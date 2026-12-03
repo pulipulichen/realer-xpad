@@ -51,7 +51,8 @@ keys in any compositor.
 
 | Command | |
 |---|---|
-| `realer-xpad` | Start, or show all open notes |
+| `realer-xpad` | Start in the tray, or show open notes if already running |
+| `realer-xpad show` | Show open notes |
 | `realer-xpad new` | Create a new note |
 | `realer-xpad toggle` | Hide all notes, or show them if hidden |
 | `realer-xpad hide` | Hide all notes |

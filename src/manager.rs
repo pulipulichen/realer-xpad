@@ -6,8 +6,8 @@ use adw::prelude::*;
 use gtk::gio;
 
 use crate::app::{App, AppInner};
-use crate::markdown;
 use crate::store::{Note, now};
+use crate::{markdown, tray};
 
 fn ago(ts: f64) -> String {
     let delta = (now() - ts).max(0.0);
@@ -32,6 +32,7 @@ fn preview(text: &str) -> String {
 pub struct Inner {
     pub window: adw::ApplicationWindow,
     pub search: gtk::SearchEntry,
+    pub menu_button: gtk::MenuButton,
     pub list: gtk::ListBox,
     pub stack: gtk::Stack,
     empty: adw::StatusPage,
@@ -63,12 +64,29 @@ impl Manager {
         new_btn.set_action_name(Some("app.new-note"));
         header.pack_start(&new_btn);
         let menu = gio::Menu::new();
-        menu.append(Some("Import from xpad…"), Some("app.import-xpad"));
-        menu.append(Some("New Note Size…"), Some("app.new-note-size"));
-        menu.append(Some("Open Notes Folder"), Some("app.open-folder"));
-        menu.append(Some("About Realer Xpad"), Some("app.about"));
-        menu.append(Some("Quit"), Some("app.quit"));
-        header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build());
+        let mut section = gio::Menu::new();
+        for (_, label, action) in tray::MENU {
+            match action {
+                Some(tray::Action::Manager) => {}
+                Some(action) => section.append(Some(label), Some(&format!("app.{}", action.name()))),
+                None => {
+                    menu.append_section(None, &section);
+                    let manager_actions = gio::Menu::new();
+                    manager_actions.append(Some("Import from xpad…"), Some("app.import-xpad"));
+                    manager_actions.append(Some("Open Notes Folder"), Some("app.open-folder"));
+                    manager_actions.append(Some("About Realer Xpad"), Some("app.about"));
+                    menu.append_section(None, &manager_actions);
+                    section = gio::Menu::new();
+                }
+            }
+        }
+        menu.append_section(None, &section);
+        let menu_button = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Application menu")
+            .menu_model(&menu)
+            .build();
+        header.pack_end(&menu_button);
 
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search notes")
@@ -116,7 +134,8 @@ impl Manager {
         view.add_bottom_bar(&bottom);
         window.set_content(Some(&view));
 
-        let manager = Manager(Rc::new(Inner { window, search, list, stack, empty, app: Rc::downgrade(&app.0) }));
+        let manager =
+            Manager(Rc::new(Inner { window, search, menu_button, list, stack, empty, app: Rc::downgrade(&app.0) }));
         let weak = Rc::downgrade(&manager.0);
         manager.search.connect_search_changed(move |_| {
             if let Some(inner) = weak.upgrade() {

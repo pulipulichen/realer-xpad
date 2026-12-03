@@ -32,6 +32,7 @@ pub const DEFAULT_SIZE: (i32, i32) = (300, 300);
 pub const MIN_NOTE_SIZE: (i32, i32) = (230, 140);
 pub const MAX_NOTE_SIZE: i32 = 4096;
 const NOTE_SIZE_SETTING: &str = "new-note-size";
+const PIN_NEW_NOTES_SETTING: &str = "pin-new-notes-to-top";
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
@@ -171,7 +172,11 @@ impl NoteStore {
 
     pub fn set_setting(&self, key: &str, value: &str) -> io::Result<()> {
         let path = self.dir.join(SETTINGS);
-        let old = fs::read_to_string(&path).unwrap_or_default();
+        let old = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err),
+        };
         let mut lines: Vec<String> =
             old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(String::from).collect();
         lines.push(format!("{key}={value}"));
@@ -193,6 +198,14 @@ impl NoteStore {
 
     pub fn set_new_note_size(&self, width: i32, height: i32) -> io::Result<()> {
         self.set_setting(NOTE_SIZE_SETTING, &format!("{width}x{height}"))
+    }
+
+    pub fn pin_new_notes(&self) -> bool {
+        self.setting(PIN_NEW_NOTES_SETTING).and_then(|value| value.parse().ok()).unwrap_or(true)
+    }
+
+    pub fn set_pin_new_notes(&self, pinned: bool) -> io::Result<()> {
+        self.set_setting(PIN_NEW_NOTES_SETTING, if pinned { "true" } else { "false" })
     }
 
     pub fn load_all(&self) -> Vec<Note> {

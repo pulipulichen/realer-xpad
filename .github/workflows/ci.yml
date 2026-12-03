@@ -182,11 +182,43 @@ jobs:
           appimage=$(ls dist/*.AppImage)
           "$appimage" --version
           dbus-run-session -- tools/headless.sh bash -c '
-            "$0" & sleep 5
+            set -eu
             sock=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
-            swaymsg -s "$sock" -t get_tree | grep -q "\"app_id\": *\"ch.giosuel.RealerXpad\"" ||
-              { echo "no native Wayland window with app_id ch.giosuel.RealerXpad" >&2; exit 1; }
-            "$0" quit' "$appimage"
+            has_window() {
+              swaymsg -s "$sock" -t get_tree | grep -q "\"app_id\": *\"ch\.giosuel\.RealerXpad\""
+            }
+            check_window() {
+              for ((i=0; i<50; i++)); do
+                if has_window; then return; fi
+                sleep 0.2
+              done
+              echo "no native Wayland window with app_id ch.giosuel.RealerXpad" >&2
+              exit 1
+            }
+            start_in_background() {
+              "$0" &
+              pid=$!
+              gdbus wait --session --timeout 10 ch.giosuel.RealerXpad
+              sleep 1
+              if has_window; then
+                echo "unexpected window after cold startup" >&2
+                exit 1
+              fi
+            }
+            start_in_background
+            if find "$REALER_XPAD_DATA" -name "*.json" | grep -q .; then
+              echo "cold startup created a note" >&2
+              exit 1
+            fi
+            "$0" new
+            check_window
+            "$0" quit
+            wait "$pid"
+            start_in_background
+            "$0" show
+            check_window
+            "$0" quit
+            wait "$pid"' "$appimage"
       - name: Publish AppImage preview
         if: github.ref == 'refs/heads/main'
         shell: bash

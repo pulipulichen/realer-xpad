@@ -253,14 +253,20 @@ fn x11_pin_action_updates_only_one_note(c: &Ctx) {
     }
     let second = c.new_window();
     pump(100);
-    gtk::prelude::WidgetExt::activate_action(&second.window, "win.pin-to-top", None).unwrap();
-    pump(100);
+    assert!(first.pin_btn.is_active() && first.note.borrow().pinned);
     assert!(second.pin_btn.is_active() && second.note.borrow().pinned);
-    assert!(!first.pin_btn.is_active() && !first.note.borrow().pinned);
-
     gtk::prelude::WidgetExt::activate_action(&second.window, "win.pin-to-top", None).unwrap();
     pump(100);
+    second.save_now();
     assert!(!second.pin_btn.is_active() && !second.note.borrow().pinned);
+    assert!(first.pin_btn.is_active() && first.note.borrow().pinned);
+    let id = second.id();
+    let store = NoteStore::new(c.app.store_dir()).unwrap();
+    assert!(store.pin_new_notes());
+    c.app.load_notes(store);
+    c.app.show_note(&id);
+    let reopened = c.app.window_for(&id).unwrap();
+    assert!(!reopened.pin_btn.is_active() && !reopened.note.borrow().pinned);
 }
 
 fn default_size_applies_to_new_notes(c: &Ctx) {
@@ -284,6 +290,94 @@ fn default_size_applies_to_new_notes(c: &Ctx) {
     let second = c.new_window();
     check_size(&second, (420, 260));
     assert_eq!(first.window.default_size(), DEFAULT_SIZE);
+}
+
+fn find_widget<T: IsA<gtk::Widget> + Clone + 'static>(root: &gtk::Widget, matches: &impl Fn(&T) -> bool) -> Option<T> {
+    if let Ok(widget) = root.clone().downcast::<T>()
+        && matches(&widget)
+    {
+        return Some(widget);
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_widget(&widget, matches) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+fn preferences_windows(c: &Ctx) -> Vec<adw::PreferencesWindow> {
+    c.app.adw().windows().into_iter().filter_map(|window| window.downcast().ok()).collect()
+}
+
+fn preferences_are_shared_and_persist(c: &Ctx) {
+    let store = NoteStore::new(c.app.store_dir()).unwrap();
+    assert_eq!(store.new_note_size(), DEFAULT_SIZE);
+    assert!(store.pin_new_notes());
+    store.set_new_note_size(420, 260).unwrap();
+    let first = c.new_window();
+    assert!(first.note.borrow().pinned);
+    let first_on_disk = store.load(&first.id()).unwrap();
+
+    c.app.open_manager();
+    let manager = c.app.manager().unwrap();
+    pump(100);
+    manager.menu_button.popup();
+    pump(50);
+    assert!(manager.menu_button.popover().unwrap().is_visible());
+    let menu = manager.menu_button.menu_model().unwrap();
+    let actions: Vec<String> = (0..menu.n_items())
+        .flat_map(|i| {
+            let section = menu.item_link(i, "section").unwrap();
+            (0..section.n_items()).filter_map(move |j| {
+                section.item_attribute_value(j, "action", None).and_then(|value| value.get::<String>())
+            })
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "app.new-note",
+            "app.show-all",
+            "app.hide-all",
+            "app.preferences",
+            "app.import-xpad",
+            "app.open-folder",
+            "app.about",
+            "app.quit"
+        ]
+    );
+    manager.menu_button.popdown();
+    gtk::prelude::WidgetExt::activate_action(&manager.menu_button, "app.preferences", None).unwrap();
+    let preferences = preferences_windows(c).pop().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&first.window, "app.preferences", None).unwrap();
+    assert_eq!(preferences_windows(c), vec![preferences.clone()]);
+    let root = preferences.upcast_ref();
+    let width = find_widget(root, &|r: &adw::SpinRow| r.title() == "Width").unwrap();
+    let height = find_widget(root, &|r: &adw::SpinRow| r.title() == "Height").unwrap();
+    let pin = find_widget(root, &|r: &adw::SwitchRow| r.title() == "Pin new notes to top").unwrap();
+    assert_eq!((width.value(), height.value()), (420.0, 260.0));
+    assert!(pin.is_active());
+    if !first.pin_btn.is_visible() {
+        assert!(pin.subtitle().is_some_and(|text| text.starts_with("Pinning is unavailable")));
+    }
+    width.set_value(450.0);
+    height.set_value(280.0);
+    pin.set_active(false);
+    assert_eq!(store.new_note_size(), (450, 280));
+    assert!(!store.pin_new_notes());
+    assert_eq!(store.load(&first.id()).unwrap(), first_on_disk);
+
+    preferences.close();
+    manager.window.close();
+    c.app.load_notes(store);
+    c.app.run_command("new");
+    let second = c.app.windows().pop().unwrap();
+    assert_eq!((second.note.borrow().width, second.note.borrow().height), (450, 280));
+    assert!(!second.note.borrow().pinned);
+    assert!(c.app.load_note_from_disk(&first.id()).unwrap().pinned);
 }
 
 fn toolbar_zoom_changes_only_one_note(c: &Ctx) {
@@ -1080,25 +1174,32 @@ fn tray_icon_registers_and_works(c: &Ctx) {
         assert!(data.chunks(4).any(|p| p[0] > 0), "not fully transparent");
     }
 
-    // Left click hides the notes, and shows them again.
-    let win = c.new_window();
-    pump(50);
-    let click = || {
-        dbus_call(
-            &conn,
-            &item,
-            "/StatusNotifierItem",
-            "org.kde.StatusNotifierItem",
-            "Activate",
-            (0i32, 0i32).to_variant(),
-        )
+    let old_note = c.new_window();
+    c.app.hide_all();
+    let send = |method: &str| {
+        dbus_call(&conn, &item, "/StatusNotifierItem", "org.kde.StatusNotifierItem", method, (0i32, 0i32).to_variant())
     };
-    click();
-    assert!(!win.window.is_visible());
-    click();
-    assert!(win.window.is_visible());
+    let store = NoteStore::new(c.app.store_dir()).unwrap();
+    store.set_new_note_size(420, 260).unwrap();
+    store.set_pin_new_notes(false).unwrap();
+    send("Activate");
+    assert_eq!(c.app.notes().len(), 2);
+    let new_note = c.app.windows().pop().unwrap();
+    wait_for_focus(&new_note);
+    assert_eq!((new_note.note.borrow().width, new_note.note.borrow().height), (420, 260));
+    assert!(!new_note.note.borrow().pinned);
+    assert!(new_note.editor.edit_view.has_focus());
+    assert!(!old_note.window.is_visible());
 
-    // The menu, as the tray reads it (GDBus checks the reply types).
+    send("SecondaryActivate");
+    assert_eq!(c.app.notes().len(), 3);
+    send("ContextMenu");
+    assert_eq!(c.app.notes().len(), 3);
+    assert!(!old_note.window.is_visible());
+    assert!(!get("ItemIsMenu").get::<bool>().unwrap());
+    assert_eq!(get("Menu").str(), Some("/MenuBar"));
+
+    // KDE reads the exported menu to present it on right click.
     let reply = dbus_call(
         &conn,
         &item,
@@ -1108,13 +1209,26 @@ fn tray_icon_registers_and_works(c: &Ctx) {
         (0i32, -1i32, Vec::<String>::new()).to_variant(),
     );
     assert_eq!(reply.type_().as_str(), "(u(ia{sv}av))");
-    assert_eq!(reply.child_value(1).child_value(2).n_children(), 6);
+    assert_eq!(reply.child_value(1).child_value(2).n_children(), 7);
 
-    // The menu's "New Note".
-    let notes = c.app.notes().len();
-    let event = (1i32, "clicked", glib::Variant::from_variant(&"".to_variant()), 0u32).to_variant();
-    dbus_call(&conn, &item, "/MenuBar", "com.canonical.dbusmenu", "Event", event);
-    assert_eq!(c.app.notes().len(), notes + 1);
+    let choose = |id: i32| {
+        let event = (id, "clicked", glib::Variant::from_variant(&"".to_variant()), 0u32).to_variant();
+        dbus_call(&conn, &item, "/MenuBar", "com.canonical.dbusmenu", "Event", event);
+    };
+    choose(1);
+    assert_eq!(c.app.notes().len(), 4);
+    choose(2);
+    assert!(old_note.window.is_visible());
+    choose(3);
+    assert!(!c.app.any_visible());
+    choose(4);
+    let manager = c.app.manager().unwrap();
+    choose(7);
+    let preferences = preferences_windows(c).pop().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&manager.menu_button, "app.preferences", None).unwrap();
+    assert_eq!(preferences_windows(c), vec![preferences.clone()]);
+    preferences.close();
+    manager.window.close();
 
     gio::bus_unown_name(owner);
     conn.unregister_object(watcher).unwrap();
@@ -1158,6 +1272,7 @@ fn main() {
         ("toolbar_follows_window_activation", toolbar_follows_window_activation),
         ("x11_pin_action_updates_only_one_note", x11_pin_action_updates_only_one_note),
         ("default_size_applies_to_new_notes", default_size_applies_to_new_notes),
+        ("preferences_are_shared_and_persist", preferences_are_shared_and_persist),
         ("toolbar_zoom_changes_only_one_note", toolbar_zoom_changes_only_one_note),
         ("shapes_are_drawn_by_dragging", shapes_are_drawn_by_dragging),
         ("undo_follows_the_tool", undo_follows_the_tool),

@@ -72,7 +72,7 @@ you used last.
   folder after asking for confirmation. Empty notes are deleted straight away.
 
 Realer Xpad keeps running in the background with every note closed, like xpad,
-and shows its logo in the system tray: click it to show or hide your notes.
+and shows its logo in the system tray. Click it to create a note, or right-click for the application menu.
 **Quit** (tray menu, notes manager, ++ctrl+q++ or `realer-xpad quit`) stops it.
 
 ## The notes manager

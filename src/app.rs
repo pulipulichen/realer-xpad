@@ -29,6 +29,7 @@ pub struct AppInner {
     notes: RefCell<HashMap<String, Rc<RefCell<Note>>>>,
     windows: RefCell<HashMap<String, NoteWindow>>,
     manager: RefCell<Option<Manager>>,
+    preferences: glib::WeakRef<adw::PreferencesWindow>,
     /// Keeps the app running with every window closed, like xpad, until Quit.
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
     tray: RefCell<Option<tray::Tray>>,
@@ -60,6 +61,7 @@ impl App {
             notes: RefCell::default(),
             windows: RefCell::default(),
             manager: RefCell::default(),
+            preferences: glib::WeakRef::new(),
             hold: RefCell::default(),
             tray: RefCell::default(),
             xpad_dir: RefCell::new(xpad::default_dir()),
@@ -113,7 +115,7 @@ impl App {
             ("manager", App::open_manager, None),
             ("import-xpad", App::import_xpad_and_report, None),
             ("open-folder", App::open_folder, None),
-            ("new-note-size", App::edit_new_note_size, None),
+            ("preferences", App::open_preferences, None),
             ("about", App::about, None),
             ("quit", App::quit_app, Some("<Ctrl>q")),
         ];
@@ -164,7 +166,11 @@ impl App {
 
     fn command_line(&self, cmdline: &gio::ApplicationCommandLine) -> glib::ExitCode {
         let args: Vec<String> = cmdline.arguments().iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        let cmd = args.first().map_or("show", String::as_str);
+        let cmd = match args.first() {
+            Some(cmd) => cmd.as_str(),
+            None if cmdline.is_remote() => "show",
+            None => return glib::ExitCode::SUCCESS,
+        };
         // Answered without starting the app: if this process just became the
         // running instance for it, don't stay in the background afterwards.
         let answer = |code| {
@@ -248,15 +254,12 @@ impl App {
         }
         let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
         let weak = Rc::downgrade(&self.0);
-        let on_action = move |action| {
-            let Some(app) = weak.upgrade().map(App) else { return };
-            match action {
-                tray::Action::Toggle => app.run_command("toggle"),
-                tray::Action::NewNote => app.new_note(),
-                tray::Action::ShowAll => app.run_command("show"),
-                tray::Action::HideAll => app.hide_all(),
-                tray::Action::Manager => app.open_manager(),
-                tray::Action::Quit => app.quit_app(),
+        let on_action = move |action: tray::Action, token: Option<&str>| {
+            let Some(inner) = weak.upgrade() else { return };
+            if let (tray::Action::NewNote, Some(token)) = (action, token) {
+                App(inner).new_note_with_token(Some(token));
+            } else {
+                inner.app.activate_action(action.name(), None);
             }
         };
         match tray::start(&connection, on_action) {
@@ -342,8 +345,13 @@ impl App {
     }
 
     pub fn new_note(&self) {
+        self.new_note_with_token(None);
+    }
+
+    fn new_note_with_token(&self, token: Option<&str>) {
         let (width, height) = self.new_note_size();
-        let mut note = Note { width, height, ..Note::default() };
+        let pinned = self.0.store.borrow().as_ref().is_none_or(NoteStore::pin_new_notes);
+        let mut note = Note { width, height, pinned, ..Note::default() };
         if !self.0.windows.borrow().is_empty() {
             // inherit the colour of the most recently used note
             let notes = self.notes();
@@ -356,6 +364,11 @@ impl App {
         self.0.notes.borrow_mut().insert(id.clone(), note.clone());
         self.save_note(&note);
         if let Some(win) = self.window_for(&id) {
+            if let Some(token) = token
+                && !crate::x11::supports(&gtk::prelude::WidgetExt::display(&win.window))
+            {
+                win.window.set_startup_id(token);
+            }
             if self.hypr().is_none() {
                 win.request_normal_startup_size(width, height);
             }
@@ -596,36 +609,85 @@ impl App {
         self.0.store.borrow().as_ref().map_or(DEFAULT_SIZE, NoteStore::new_note_size)
     }
 
-    fn edit_new_note_size(&self) {
-        let (width, height) = self.new_note_size();
-        let group = adw::PreferencesGroup::builder().description("Size in pixels for newly created notes.").build();
-        let width_row = adw::SpinRow::with_range(MIN_NOTE_SIZE.0.into(), MAX_NOTE_SIZE.into(), 1.0);
-        width_row.set_title("Width");
-        width_row.set_value(width.into());
-        let height_row = adw::SpinRow::with_range(MIN_NOTE_SIZE.1.into(), MAX_NOTE_SIZE.into(), 1.0);
-        height_row.set_title("Height");
-        height_row.set_value(height.into());
-        group.add(&width_row);
-        group.add(&height_row);
+    pub fn can_pin(&self) -> bool {
+        self.hypr().is_some() || gtk::gdk::Display::default().is_some_and(|display| crate::x11::supports(&display))
+    }
 
-        let dialog = adw::AlertDialog::builder().heading("New Note Size").extra_child(&group).build();
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("save", "Save");
-        dialog.set_default_response(Some("save"));
-        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+    fn open_preferences(&self) {
+        if let Some(window) = self.0.preferences.upgrade().filter(|window| window.application().is_some()) {
+            window.present();
+            return;
+        }
+
+        let window = adw::PreferencesWindow::builder()
+            .application(&self.0.app)
+            .title("Preferences")
+            .default_width(460)
+            .default_height(400)
+            .search_enabled(false)
+            .build();
+        let page = adw::PreferencesPage::builder().title("New Notes").build();
+        let group = adw::PreferencesGroup::builder().title("Default note size").build();
+        let (width, height) = self.new_note_size();
+        for (title, min, value, is_width) in
+            [("Width", MIN_NOTE_SIZE.0, width, true), ("Height", MIN_NOTE_SIZE.1, height, false)]
+        {
+            let row = adw::SpinRow::with_range(min.into(), MAX_NOTE_SIZE.into(), 1.0);
+            row.set_title(title);
+            row.set_subtitle("Pixels");
+            row.set_value(value.into());
+            let weak = Rc::downgrade(&self.0);
+            row.connect_value_notify(move |row| {
+                let Some(inner) = weak.upgrade() else { return };
+                let store = inner.store.borrow();
+                let Some(store) = store.as_ref() else { return };
+                let (width, height) = store.new_note_size();
+                let old = if is_width { width } else { height };
+                let value = row.value().round() as i32;
+                if value != old {
+                    let (width, height) = if is_width { (value, height) } else { (width, value) };
+                    if let Err(err) = store.set_new_note_size(width, height) {
+                        row.set_value(old.into());
+                        App(inner.clone()).preferences_save_error(&err);
+                    }
+                }
+            });
+            group.add(&row);
+        }
+        page.add(&group);
+
+        let group = adw::PreferencesGroup::new();
+        let pin = adw::SwitchRow::builder().title("Pin new notes to top").build();
+        pin.set_active(self.0.store.borrow().as_ref().is_none_or(NoteStore::pin_new_notes));
+        if !self.can_pin() {
+            pin.set_subtitle("Pinning is unavailable in this session. This setting applies on X11 or Hyprland.");
+        }
         let weak = Rc::downgrade(&self.0);
-        dialog.connect_response(Some("save"), move |_, _| {
-            let Some(app) = weak.upgrade().map(App) else { return };
-            let (width, height) = (width_row.value().round() as i32, height_row.value().round() as i32);
-            let result = app.0.store.borrow().as_ref().map(|store| store.set_new_note_size(width, height));
-            if let Some(Err(err)) = result {
-                let error =
-                    adw::AlertDialog::builder().heading("Could Not Save New Note Size").body(err.to_string()).build();
-                error.add_response("close", "Close");
-                error.present(app.dialog_parent().as_ref());
+        pin.connect_active_notify(move |pin| {
+            let Some(inner) = weak.upgrade() else { return };
+            let store = inner.store.borrow();
+            let Some(store) = store.as_ref() else { return };
+            let old = store.pin_new_notes();
+            if pin.is_active() != old
+                && let Err(err) = store.set_pin_new_notes(pin.is_active())
+            {
+                pin.set_active(old);
+                App(inner.clone()).preferences_save_error(&err);
             }
         });
-        dialog.present(self.dialog_parent().as_ref());
+        group.add(&pin);
+        page.add(&group);
+        window.add(&page);
+        self.0.preferences.set(Some(&window));
+        window.present();
+    }
+
+    fn preferences_save_error(&self, err: &std::io::Error) {
+        let error = adw::AlertDialog::builder().heading("Could Not Save Preferences").body(err.to_string()).build();
+        error.add_response("close", "Close");
+        if let Some(window) = self.0.preferences.upgrade() {
+            error.present(Some(&window));
+        }
     }
 
     fn open_folder(&self) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-03
+
+- Add shared Preferences for new-note size and pinning, with the same entry point from the tray, Notes Manager, and note menus (#10, #13, #14).
+- Start in the background and create a new note on either left- or middle-click of the tray icon (#11, #12).
+- Update AppImage smoke tests to check cold startup with both empty and populated note stores, then open a window with an explicit command.
+
 ## 2026-11-28
 
 - Replace the note toolbar's zoom glyphs with bundled symbolic A+ and A− icons and show the keyboard shortcuts in the tooltips ([#8](https://github.com/pulipulichen/realer-xpad/issues/8)). Breeze's equivalent icons use arrows.

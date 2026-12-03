@@ -5,6 +5,7 @@
 //! use the app directly. The item registers with the tray under the app's
 //! unique bus name, so the Flatpak only needs to talk to the watcher.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gtk::gio::prelude::*;
@@ -38,6 +39,7 @@ const INTERFACES: &str = r#"
     <property name="ItemIsMenu" type="b" access="read"/>
     <property name="Menu" type="o" access="read"/>
     <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="ProvideXdgActivationToken"><arg name="token" type="s" direction="in"/></method>
     <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
     <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
     <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
@@ -101,21 +103,34 @@ const INTERFACES: &str = r#"
 /// What the user asked for through the tray icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Left click: show the notes, or hide them if some are showing.
-    Toggle,
     NewNote,
     ShowAll,
     HideAll,
     Manager,
+    Preferences,
     Quit,
 }
 
-/// The menu: (id, label, action). `None` is a separator.
-pub const MENU: [(i32, &str, Option<Action>); 6] = [
+impl Action {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NewNote => "new-note",
+            Self::ShowAll => "show-all",
+            Self::HideAll => "hide-all",
+            Self::Manager => "manager",
+            Self::Preferences => "preferences",
+            Self::Quit => "quit",
+        }
+    }
+}
+
+/// Shared application menu: (dbusmenu ID, label, action). `None` is a separator.
+pub const MENU: [(i32, &str, Option<Action>); 7] = [
     (1, "New Note", Some(Action::NewNote)),
     (2, "Show All Notes", Some(Action::ShowAll)),
     (3, "Hide All Notes", Some(Action::HideAll)),
     (4, "All Notes…", Some(Action::Manager)),
+    (7, "Preferences…", Some(Action::Preferences)),
     (5, "", None),
     (6, "Quit", Some(Action::Quit)),
 ];
@@ -141,7 +156,10 @@ impl Drop for Tray {
 
 /// Serve the tray icon on `connection` and register it with the tray whenever
 /// one is (or later becomes) available. `on_action` runs on the main loop.
-pub fn start(connection: &gio::DBusConnection, on_action: impl Fn(Action) + 'static) -> Result<Tray, glib::Error> {
+pub fn start(
+    connection: &gio::DBusConnection,
+    on_action: impl Fn(Action, Option<&str>) + 'static,
+) -> Result<Tray, glib::Error> {
     let node = gio::DBusNodeInfo::for_xml(INTERFACES)?;
     let item = node.lookup_interface("org.kde.StatusNotifierItem").expect("item interface");
     let menu = node.lookup_interface("com.canonical.dbusmenu").expect("menu interface");
@@ -153,11 +171,24 @@ pub fn start(connection: &gio::DBusConnection, on_action: impl Fn(Action) + 'sta
         .property(move |_, _, _, _, name| item_property(name, &pixmaps))
         .method_call({
             let on_action = on_action.clone();
-            move |_, _, _, _, method, _, invocation| {
+            let activation_token = RefCell::new(None);
+            move |_, sender, _, _, method, params, invocation| {
                 match method {
-                    "Activate" => on_action(Action::Toggle),
-                    "SecondaryActivate" => on_action(Action::NewNote),
-                    _ => {} // ContextMenu, Scroll: the tray shows our menu itself
+                    // Plasma sends a Wayland focus token before activating the tray item.
+                    "ProvideXdgActivationToken" => {
+                        if let Some(((token,), sender)) = params.get::<(String,)>().zip(sender) {
+                            activation_token.replace(Some((sender.to_owned(), token)));
+                        }
+                    }
+                    "Activate" | "SecondaryActivate" => {
+                        let token = activation_token.take();
+                        let token = token
+                            .as_ref()
+                            .filter(|(owner, token)| sender == Some(owner.as_str()) && !token.is_empty())
+                            .map(|(_, token)| token.as_str());
+                        on_action(Action::NewNote, token);
+                    }
+                    _ => {} // The tray presents the exported menu itself.
                 }
                 invocation.return_value(None);
             }
@@ -169,7 +200,7 @@ pub fn start(connection: &gio::DBusConnection, on_action: impl Fn(Action) + 'sta
         .method_call(move |_, _, _, _, method, params, invocation| {
             let reply = menu_call(method, &params, &|id| {
                 if let Some(action) = action_for(id) {
-                    on_action(action);
+                    on_action(action, None);
                 }
             });
             invocation.return_value(reply.as_ref());
@@ -231,7 +262,7 @@ fn item_property(name: &str, pixmaps: &[Pixmap]) -> Variant {
         "IconPixmap" => pixmaps.to_vec().to_variant(),
         "ItemIsMenu" => false.to_variant(),
         "Menu" => glib::variant::ObjectPath::try_from(MENU_PATH).expect("object path").to_variant(),
-        "ToolTip" => ("", none, APP_NAME, "Click to show or hide your notes").to_variant(),
+        "ToolTip" => ("", none, APP_NAME, "Click to create a new note").to_variant(),
         "OverlayIconPixmap" | "AttentionIconPixmap" => none.to_variant(),
         _ => "".to_variant(), // IconName, IconThemePath, OverlayIconName, AttentionIconName, AttentionMovieName
     }
@@ -355,7 +386,7 @@ mod tests {
         let first = children.child_value(0).as_variant().unwrap();
         let props = first.child_value(1).get::<HashMap<String, Variant>>().unwrap();
         assert_eq!(props["label"].str(), Some("New Note"));
-        let separator = children.child_value(4).as_variant().unwrap();
+        let separator = children.child_value(5).as_variant().unwrap();
         let props = separator.child_value(1).get::<HashMap<String, Variant>>().unwrap();
         assert_eq!(props["type"].str(), Some("separator"));
     }

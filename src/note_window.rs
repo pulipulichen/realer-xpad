@@ -194,18 +194,19 @@ impl NoteWindow {
 
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         let hyprland = app.hypr().is_some();
-        let can_pin = hyprland || crate::x11::supports(&gtk::prelude::WidgetExt::display(&window));
+        let can_pin = app.can_pin();
         let pin_hint = if hyprland { "Keep on top, on every workspace" } else { "Keep on top" };
         let pin_btn = toggle("rx-pin-symbolic", pin_hint, true);
         pin_btn.set_visible(can_pin);
         pin_btn.set_active(pinned);
         end.append(&pin_btn);
+        let menu = menu(can_pin, &pin_btn);
         let menu_btn = note_btn(
             gtk::MenuButton::builder()
                 .icon_name("view-more-symbolic")
                 .tooltip_text("Menu")
                 .valign(gtk::Align::Center)
-                .menu_model(&menu(can_pin))
+                .menu_model(&menu)
                 .build(),
             true,
         );
@@ -535,7 +536,18 @@ impl NoteWindow {
 
         self.connect_pictures();
         if can_pin {
-            self.window.add_action(&gio::PropertyAction::new("pin-to-top", &self.pin_btn, "active"));
+            let action = gio::SimpleAction::new("pin-to-top", None);
+            let button = self.pin_btn.downgrade();
+            action.connect_activate(move |_, _| {
+                if let Some(button) = button.upgrade() {
+                    button.set_active(!button.is_active());
+                }
+            });
+            self.window.add_action(&action);
+        } else {
+            let action = gio::SimpleAction::new("pin-to-top", None);
+            action.set_enabled(false);
+            self.window.add_action(&action);
         }
 
         for (name, f) in [
@@ -1202,17 +1214,25 @@ pub fn initial_title(id: &str) -> String {
     format!("realer-xpad-{id}")
 }
 
-fn menu(can_pin: bool) -> gio::Menu {
+fn menu(can_pin: bool, pin_btn: &gtk::ToggleButton) -> gio::Menu {
     let menu = gio::Menu::new();
     let section = gio::Menu::new();
     section.append(Some("New Note"), Some("app.new-note"));
     section.append(Some("All Notes"), Some("app.manager"));
-    section.append(Some("New Note Size…"), Some("app.new-note-size"));
+    section.append(Some("Preferences…"), Some("app.preferences"));
     section.append(Some("Hide All Notes"), Some("app.hide-all"));
     menu.append_section(None, &section);
     let section = gio::Menu::new();
     if can_pin {
-        section.append(Some("Pin to Top"), Some("win.pin-to-top"));
+        let pin_label = |pinned| if pinned { "Unpin from Top" } else { "Pin to Top" };
+        section.append(Some(pin_label(pin_btn.is_active())), Some("win.pin-to-top"));
+        let section = section.clone();
+        pin_btn.connect_toggled(move |button| {
+            section.remove(0);
+            section.insert(0, Some(pin_label(button.is_active())), Some("win.pin-to-top"));
+        });
+    } else {
+        section.append(Some("Pin to Top unavailable in this session"), Some("win.pin-to-top"));
     }
     section.append(Some("Delete Note"), Some("win.delete"));
     menu.append_section(None, &section);
