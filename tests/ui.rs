@@ -15,7 +15,7 @@ use realer_xpad::app::App;
 use realer_xpad::drawing::Stroke;
 use realer_xpad::editor::MarkdownEditor;
 use realer_xpad::note_window::NoteWindow;
-use realer_xpad::store::{DEFAULT_SIZE, Note, NoteStore};
+use realer_xpad::store::{DEFAULT_SIZE, Note, NotePosition, NoteStore};
 
 /// Run the main loop for a little while.
 fn pump(ms: u64) {
@@ -315,6 +315,7 @@ fn preferences_windows(c: &Ctx) -> Vec<adw::PreferencesWindow> {
 fn preferences_are_shared_and_persist(c: &Ctx) {
     let store = NoteStore::new(c.app.store_dir()).unwrap();
     assert_eq!(store.new_note_size(), DEFAULT_SIZE);
+    assert_eq!(store.new_note_position(), NotePosition::BottomRight);
     assert!(store.pin_new_notes());
     store.set_new_note_size(420, 260).unwrap();
     let first = c.new_window();
@@ -358,7 +359,12 @@ fn preferences_are_shared_and_persist(c: &Ctx) {
     let width = find_widget(root, &|r: &adw::SpinRow| r.title() == "Width").unwrap();
     let height = find_widget(root, &|r: &adw::SpinRow| r.title() == "Height").unwrap();
     let pin = find_widget(root, &|r: &adw::SwitchRow| r.title() == "Pin new notes to top").unwrap();
+    let position = find_widget(root, &|r: &adw::ComboRow| r.title() == "Default note position").unwrap();
     assert_eq!((width.value(), height.value()), (420.0, 260.0));
+    assert_eq!(position.selected(), NotePosition::BottomRight.index());
+    if !c.app.can_position_notes() {
+        assert!(position.subtitle().is_some_and(|text| text.contains("Wayland")));
+    }
     assert!(pin.is_active());
     if !first.pin_btn.is_visible() {
         assert!(pin.subtitle().is_some_and(|text| text.starts_with("Pinning is unavailable")));
@@ -366,7 +372,9 @@ fn preferences_are_shared_and_persist(c: &Ctx) {
     width.set_value(450.0);
     height.set_value(280.0);
     pin.set_active(false);
+    position.set_selected(NotePosition::TopLeft.index());
     assert_eq!(store.new_note_size(), (450, 280));
+    assert_eq!(store.new_note_position(), NotePosition::TopLeft);
     assert!(!store.pin_new_notes());
     assert_eq!(store.load(&first.id()).unwrap(), first_on_disk);
 
@@ -376,6 +384,7 @@ fn preferences_are_shared_and_persist(c: &Ctx) {
     c.app.run_command("new");
     let second = c.app.windows().pop().unwrap();
     assert_eq!((second.note.borrow().width, second.note.borrow().height), (450, 280));
+    assert_eq!(c.app.new_note_position(), NotePosition::TopLeft);
     assert!(!second.note.borrow().pinned);
     assert!(c.app.load_note_from_disk(&first.id()).unwrap().pinned);
 }

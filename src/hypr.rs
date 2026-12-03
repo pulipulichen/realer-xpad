@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::store::NotePosition;
+
 fn socket_path() -> Option<PathBuf> {
     let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     let mut candidates = Vec::new();
@@ -182,6 +184,42 @@ impl Hyprland {
     pub fn geometry(client: &Value) -> (i32, i32, i32, i32) {
         let n = |v: &Value| v.as_i64().unwrap_or(0) as i32;
         (n(&client["at"][0]), n(&client["at"][1]), n(&client["size"][0]), n(&client["size"][1]))
+    }
+
+    /// Calculate a new note's anchor inside the current monitor's unreserved area.
+    pub fn default_position(
+        &self,
+        client: &Value,
+        position: NotePosition,
+        width: i32,
+        height: i32,
+    ) -> Option<(i32, i32)> {
+        let monitors: Vec<Value> = serde_json::from_str(&self.request("j/monitors").ok()?).ok()?;
+        let monitor_id = client["monitor"].as_i64();
+        let monitor = monitors
+            .iter()
+            .find(|monitor| monitor_id.is_some_and(|id| monitor["id"].as_i64() == Some(id)))
+            .or_else(|| monitors.iter().find(|monitor| monitor["focused"].as_bool() == Some(true)))?;
+        let number = |value: &Value| value.as_i64().unwrap_or(0) as i32;
+        let x = number(&monitor["x"]);
+        let y = number(&monitor["y"]);
+        let monitor_width = number(&monitor["width"]);
+        let monitor_height = number(&monitor["height"]);
+        if monitor_width <= 0 || monitor_height <= 0 {
+            return None;
+        }
+        // Hyprland reports reserved space as [top, bottom, left, right].
+        let top = number(&monitor["reserved"][0]);
+        let bottom = number(&monitor["reserved"][1]);
+        let left = number(&monitor["reserved"][2]);
+        let right = number(&monitor["reserved"][3]);
+        let area = (
+            x.saturating_add(left),
+            y.saturating_add(top),
+            monitor_width.saturating_sub(left).saturating_sub(right).max(1),
+            monitor_height.saturating_sub(top).saturating_sub(bottom).max(1),
+        );
+        Some(position.coordinates(area, width, height, 16))
     }
 }
 

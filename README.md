@@ -104,7 +104,7 @@ Then launch **Realer Xpad** from your app launcher, or run `realer-xpad`. The ap
 
 **Coming from xpad?** On an explicit `realer-xpad show` in an empty profile, Realer Xpad offers to bring your xpad notes over, with their text, colours and sizes. xpad itself stays untouched. Later imports: **Import from xpad…** in the notes manager, or `realer-xpad import-xpad`.
 
-Choose **Preferences…** from the tray, the Notes Manager, or a note to set the starting size (300 × 300 by default) and whether new notes are pinned (enabled by default). Use the zoom buttons next to a note’s colour picker to change only that note’s text size.
+Choose **Preferences…** from the tray, the Notes Manager, or a note to set the starting size (300 × 300 by default), default position (bottom-right by default on X11 and Hyprland), and whether new notes are pinned (enabled by default). Native Wayland sessions do not let applications set window coordinates, so the position preference is saved but cannot be applied there. Use the zoom buttons next to a note’s colour picker to change only that note’s text size.
 
 **Pin to Top** is available in the note menu on X11 and Hyprland. On a Plasma Wayland session, use the window manager’s **Keep Above Others** command for native Wayland windows. If you want the in-app toggle under Plasma Wayland, quit Realer Xpad and relaunch with `GDK_BACKEND=x11` to use XWayland.
 

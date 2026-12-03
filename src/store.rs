@@ -33,6 +33,82 @@ pub const MIN_NOTE_SIZE: (i32, i32) = (230, 140);
 pub const MAX_NOTE_SIZE: i32 = 4096;
 const NOTE_SIZE_SETTING: &str = "new-note-size";
 const PIN_NEW_NOTES_SETTING: &str = "pin-new-notes-to-top";
+const NEW_NOTE_POSITION_SETTING: &str = "new-note-position";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotePosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+    Center,
+}
+
+impl NotePosition {
+    pub fn setting_value(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+            Self::Center => "center",
+        }
+    }
+
+    pub fn from_setting(value: &str) -> Option<Self> {
+        match value {
+            "top-left" => Some(Self::TopLeft),
+            "top-right" => Some(Self::TopRight),
+            "bottom-left" => Some(Self::BottomLeft),
+            "bottom-right" => Some(Self::BottomRight),
+            "center" => Some(Self::Center),
+            _ => None,
+        }
+    }
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::TopLeft => 0,
+            Self::TopRight => 1,
+            Self::BottomLeft => 2,
+            Self::BottomRight => 3,
+            Self::Center => 4,
+        }
+    }
+
+    pub fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::TopLeft),
+            1 => Some(Self::TopRight),
+            2 => Some(Self::BottomLeft),
+            3 => Some(Self::BottomRight),
+            4 => Some(Self::Center),
+            _ => None,
+        }
+    }
+
+    /// Coordinates within a usable work area, with a small inset from its edges.
+    pub fn coordinates(self, area: (i32, i32, i32, i32), width: i32, height: i32, margin: i32) -> (i32, i32) {
+        let (x, y, area_width, area_height) = area;
+        let margin = margin.max(0);
+        let right = x.saturating_add(area_width).saturating_sub(width).saturating_sub(margin).max(x);
+        let bottom = y.saturating_add(area_height).saturating_sub(height).saturating_sub(margin).max(y);
+        let left = x.saturating_add(margin).min(right);
+        let top = y.saturating_add(margin).min(bottom);
+
+        match self {
+            Self::TopLeft => (left, top),
+            Self::TopRight => (right, top),
+            Self::BottomLeft => (left, bottom),
+            Self::BottomRight => (right, bottom),
+            Self::Center => (
+                x.saturating_add(area_width.saturating_sub(width).max(0) / 2),
+                y.saturating_add(area_height.saturating_sub(height).max(0) / 2),
+            ),
+        }
+    }
+}
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
@@ -206,6 +282,16 @@ impl NoteStore {
 
     pub fn set_pin_new_notes(&self, pinned: bool) -> io::Result<()> {
         self.set_setting(PIN_NEW_NOTES_SETTING, if pinned { "true" } else { "false" })
+    }
+
+    pub fn new_note_position(&self) -> NotePosition {
+        self.setting(NEW_NOTE_POSITION_SETTING)
+            .and_then(|value| NotePosition::from_setting(&value))
+            .unwrap_or_default()
+    }
+
+    pub fn set_new_note_position(&self, position: NotePosition) -> io::Result<()> {
+        self.set_setting(NEW_NOTE_POSITION_SETTING, position.setting_value())
     }
 
     pub fn load_all(&self) -> Vec<Note> {
@@ -510,6 +596,30 @@ mod tests {
         assert_eq!((note.color.as_str(), note.width, note.pinned, note.visible), ("sky", 280, true, false));
         assert_eq!(note.strokes[0].points, [(1.0, 2.0, 0.5)]);
         assert_eq!(note.text, "- [ ] hi");
+    }
+
+    #[test]
+    fn new_note_position_defaults_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NoteStore::new(dir.path()).unwrap();
+        assert_eq!(store.new_note_position(), NotePosition::BottomRight);
+
+        store.set_new_note_position(NotePosition::TopLeft).unwrap();
+        assert_eq!(store.new_note_position(), NotePosition::TopLeft);
+
+        fs::write(store.dir.join(SETTINGS), "new-note-position=not-a-position\n").unwrap();
+        assert_eq!(store.new_note_position(), NotePosition::BottomRight);
+    }
+
+    #[test]
+    fn note_position_coordinates_cover_all_anchors() {
+        let area = (100, 200, 1000, 800);
+        assert_eq!(NotePosition::TopLeft.coordinates(area, 300, 200, 16), (116, 216));
+        assert_eq!(NotePosition::TopRight.coordinates(area, 300, 200, 16), (784, 216));
+        assert_eq!(NotePosition::BottomLeft.coordinates(area, 300, 200, 16), (116, 784));
+        assert_eq!(NotePosition::BottomRight.coordinates(area, 300, 200, 16), (784, 784));
+        assert_eq!(NotePosition::Center.coordinates(area, 300, 200, 16), (450, 500));
+        assert_eq!(NotePosition::BottomRight.coordinates((0, 0, 100, 100), 300, 300, 16), (0, 0));
     }
 
     #[test]
