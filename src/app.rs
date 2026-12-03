@@ -339,9 +339,10 @@ impl App {
         let win = NoteWindow::new(self, note);
         let weak = Rc::downgrade(&self.0);
         let id_owned = id.to_string();
+        let initial_position = Cell::new(new_note_position);
         win.window.connect_map(move |_| {
             if let Some(inner) = weak.upgrade() {
-                App(inner).on_note_mapped(&id_owned, new_note_position);
+                App(inner).on_note_mapped(&id_owned, initial_position.take());
             }
         });
         self.0.windows.borrow_mut().insert(id.into(), win.clone());
