@@ -59,7 +59,11 @@ pub fn supports(display: &gdk::Display) -> bool {
     display.type_().name() == "GdkX11Display"
 }
 
-unsafe fn cardinal_property(display: *mut c_void, window: c_ulong, name: *const std::ffi::c_char) -> Option<Vec<c_ulong>> {
+unsafe fn cardinal_property(
+    display: *mut c_void,
+    window: c_ulong,
+    name: *const std::ffi::c_char,
+) -> Option<Vec<c_ulong>> {
     let atom = unsafe { XInternAtom(display, name, 0) };
     let mut actual_type = 0;
     let mut actual_format = 0;

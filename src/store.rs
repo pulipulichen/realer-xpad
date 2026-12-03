@@ -285,9 +285,7 @@ impl NoteStore {
     }
 
     pub fn new_note_position(&self) -> NotePosition {
-        self.setting(NEW_NOTE_POSITION_SETTING)
-            .and_then(|value| NotePosition::from_setting(&value))
-            .unwrap_or_default()
+        self.setting(NEW_NOTE_POSITION_SETTING).and_then(|value| NotePosition::from_setting(&value)).unwrap_or_default()
     }
 
     pub fn set_new_note_position(&self, position: NotePosition) -> io::Result<()> {
