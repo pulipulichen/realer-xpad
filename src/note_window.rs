@@ -108,6 +108,7 @@ pub struct Inner {
     case_sensitive: gtk::ToggleButton,
     search_count: gtk::Label,
     search_index: std::cell::Cell<usize>,
+    resize_generation: std::cell::Cell<u32>,
     toast: adw::ToastOverlay,
     pub undo_btn: gtk::Button,
     pub redo_btn: gtk::Button,
@@ -413,6 +414,7 @@ impl NoteWindow {
             case_sensitive,
             search_count,
             search_index: Default::default(),
+            resize_generation: Default::default(),
             toast,
             undo_btn,
             redo_btn,
@@ -1205,6 +1207,8 @@ impl NoteWindow {
     fn reset_size(&self) {
         let Some(app) = self.app() else { return };
         let (width, height) = app.new_note_size();
+        let generation = self.resize_generation.get().wrapping_add(1);
+        self.resize_generation.set(generation);
         self.window.unfullscreen();
         self.window.unmaximize();
         self.window.set_default_size(width, height);
@@ -1212,14 +1216,44 @@ impl NoteWindow {
             if let Some(client) = hypr.find(&self.initial_title(), None) {
                 hypr.place(client["address"].as_str().unwrap_or_default(), None, width, height);
             }
-        } else {
+        } else if crate::x11::supports(&gtk::prelude::WidgetExt::display(&self.window)) {
             let cb = self.bind(move |w| {
+                if generation != w.resize_generation.get() {
+                    return;
+                }
                 if let Some(surface) = w.window.surface() {
                     crate::x11::resize_to_fit(&surface, width, height, (w.window.width(), w.window.height()));
                 }
                 w.schedule_save();
             });
             glib::timeout_add_local_once(Duration::from_millis(250), cb);
+        } else {
+            // An already mapped Wayland toplevel may retain the compositor's
+            // last configured size despite set_default_size(). Temporarily
+            // publish fixed size hints, then restore normal resizing.
+            self.window.set_resizable(false);
+            self.window.set_size_request(width, height);
+            self.window.set_default_size(width, height);
+            let weak = self.weak();
+            let started = Instant::now();
+            glib::timeout_add_local(Duration::from_millis(25), move || {
+                let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
+                let w = NoteWindow(inner);
+                if generation != w.resize_generation.get() {
+                    return glib::ControlFlow::Break;
+                }
+                let reached = w.window.content().is_some_and(|c| (c.width(), c.height()) == (width, height));
+                if w.window.is_mapped() && !reached && started.elapsed() < Duration::from_millis(1200) {
+                    return glib::ControlFlow::Continue;
+                }
+                w.window.set_size_request(MIN_NOTE_SIZE.0, MIN_NOTE_SIZE.1);
+                w.window.set_resizable(true);
+                w.schedule_save();
+                if !reached && w.window.is_mapped() {
+                    w.toast.add_toast(adw::Toast::new("Window manager limited the requested note size"));
+                }
+                glib::ControlFlow::Break
+            });
         }
         self.schedule_save();
     }
