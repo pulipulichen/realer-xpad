@@ -1599,11 +1599,12 @@ impl CleanupDialog {
 
     fn close(&self, focus: bool) {
         self.window.set_visible(false);
-        if focus && let Some(note) = self.note.upgrade().map(NoteWindow) {
-            if note.window.is_visible() {
-                note.window.present();
-                note.editor.show_edit(None);
-            }
+        if focus
+            && let Some(note) = self.note.upgrade().map(NoteWindow)
+            && note.window.is_visible()
+        {
+            note.window.present();
+            note.editor.show_edit(None);
         }
     }
 }
