@@ -333,7 +333,7 @@ impl App {
         self.window_for_with_position(id, None)
     }
 
-    fn window_for_with_position(&self, id: &str, new_note_position: Option<NotePosition>) -> Option<NoteWindow> {
+    fn window_for_with_position(&self, id: &str, new_note_position: Option<(NotePosition, Option<String>)>) -> Option<NoteWindow> {
         if let Some(win) = self.0.windows.borrow().get(id) {
             return Some(win.clone());
         }
@@ -341,7 +341,7 @@ impl App {
         let win = NoteWindow::new(self, note);
         let weak = Rc::downgrade(&self.0);
         let id_owned = id.to_string();
-        let startup = new_note_position.map(|position| {
+        let startup = new_note_position.map(|(position, source)| {
             let activation =
                 if self.hypr().is_none() && crate::x11::supports(&gtk::prelude::WidgetExt::display(&win.window)) {
                     gtk::prelude::WidgetExt::realize(&win.window);
@@ -349,12 +349,12 @@ impl App {
                 } else {
                     None
                 };
-            (position, activation)
+            (position, activation, source)
         });
-        let initial_position = Cell::new(startup);
+        let initial_position = RefCell::new(startup);
         win.window.connect_map(move |_| {
             if let Some(inner) = weak.upgrade() {
-                App(inner).on_note_mapped(&id_owned, initial_position.take());
+                App(inner).on_note_mapped(&id_owned, initial_position.borrow_mut().take());
             }
         });
         self.0.windows.borrow_mut().insert(id.into(), win.clone());
@@ -362,10 +362,18 @@ impl App {
     }
 
     pub fn new_note(&self) {
-        self.new_note_with_token(None);
+        self.new_note_from(None, None);
     }
 
     fn new_note_with_token(&self, token: Option<&str>) {
+        self.new_note_from(token, None);
+    }
+
+    pub fn new_note_beside(&self, source: &NoteWindow) {
+        self.new_note_from(None, Some(source.id()));
+    }
+
+    fn new_note_from(&self, token: Option<&str>, source: Option<String>) {
         let (width, height) = self.new_note_size();
         let position = self.new_note_position();
         let pinned = self.0.store.borrow().as_ref().is_none_or(NoteStore::pin_new_notes);
@@ -381,7 +389,7 @@ impl App {
         let note = Rc::new(RefCell::new(note));
         self.0.notes.borrow_mut().insert(id.clone(), note.clone());
         self.save_note(&note);
-        if let Some(win) = self.window_for_with_position(&id, Some(position)) {
+        if let Some(win) = self.window_for_with_position(&id, Some((position, source))) {
             self.0.newest_note_window.set(Some(&win.window));
             if let Some(token) = token
                 && !crate::x11::supports(&gtk::prelude::WidgetExt::display(&win.window))
@@ -625,6 +633,14 @@ impl App {
         manager.window.present();
     }
 
+    pub fn avoid_overlap(&self) -> bool {
+        self.0.store.borrow().as_ref().is_none_or(NoteStore::avoid_overlap)
+    }
+
+    pub fn rich_copy(&self) -> bool {
+        self.0.store.borrow().as_ref().is_none_or(NoteStore::rich_copy)
+    }
+
     pub fn new_note_size(&self) -> (i32, i32) {
         self.0.store.borrow().as_ref().map_or(DEFAULT_SIZE, NoteStore::new_note_size)
     }
@@ -708,6 +724,38 @@ impl App {
             }
         });
         group.add(&position);
+        let avoid = adw::SwitchRow::builder().title("Automatically avoid overlapping notes").build();
+        avoid.set_active(self.avoid_overlap());
+        if !self.can_position_notes() {
+            avoid.set_subtitle("Unavailable on this Wayland compositor.");
+        }
+        let weak = Rc::downgrade(&self.0);
+        avoid.connect_active_notify(move |row| {
+            let Some(inner) = weak.upgrade() else { return };
+            let store = inner.store.borrow();
+            let Some(store) = store.as_ref() else { return };
+            if let Err(err) = store.set_setting("avoid-note-overlap", &row.is_active().to_string()) {
+                App(inner.clone()).preferences_save_error(&err);
+            }
+        });
+        group.add(&avoid);
+        page.add(&group);
+
+        let group = adw::PreferencesGroup::new();
+        let formats = gtk::StringList::new(&["Rich text", "Plain text"]);
+        let copy = adw::ComboRow::builder().title("Copy all format").model(&formats).build();
+        copy.set_selected(u32::from(!self.rich_copy()));
+        let weak = Rc::downgrade(&self.0);
+        copy.connect_selected_notify(move |row| {
+            let Some(inner) = weak.upgrade() else { return };
+            let store = inner.store.borrow();
+            let Some(store) = store.as_ref() else { return };
+            let format = if row.selected() == 0 { "rich" } else { "plain" };
+            if let Err(err) = store.set_setting("copy-all-format", format) {
+                App(inner.clone()).preferences_save_error(&err);
+            }
+        });
+        group.add(&copy);
         page.add(&group);
 
         let group = adw::PreferencesGroup::new();
@@ -766,10 +814,10 @@ impl App {
 
     // -- Hyprland -------------------------------------------------------
 
-    fn on_note_mapped(&self, id: &str, startup: Option<(NotePosition, Option<crate::x11::Activation>)>) {
+    fn on_note_mapped(&self, id: &str, startup: Option<(NotePosition, Option<crate::x11::Activation>, Option<String>)>) {
         let Some(win) = self.0.windows.borrow().get(id).cloned() else { return };
         let Some(hypr) = self.hypr() else {
-            if let Some((position, Some(activation))) = startup
+            if let Some((position, Some(activation), source)) = startup
                 && let Some(surface) = win.window.surface()
             {
                 let window = win.window.downgrade();
@@ -784,7 +832,23 @@ impl App {
                     attempts += 1;
                     // KWin's initial size hints are temporarily fixed by
                     // request_normal_startup_size. Wait until resizing is enabled.
-                    let placed = window.is_resizable() && placement.advance(&surface, position);
+                    let (others, source_surface) = app.upgrade().map_or_else(
+                        || (Vec::new(), None),
+                        |inner| {
+                            let app = App(inner);
+                            if !app.avoid_overlap() {
+                                return (Vec::new(), None);
+                            }
+                            let others = app.windows().into_iter().filter_map(|w| {
+                                (w.window != window && w.window.is_mapped()).then(|| w.window.surface()).flatten()
+                            }).collect();
+                            let origin = source.as_ref().and_then(|id| app.0.windows.borrow().get(id).cloned())
+                                .and_then(|w| w.window.surface());
+                            (others, origin)
+                        },
+                    );
+                    let placed = window.is_resizable()
+                        && placement.advance_smart(&surface, position, &others, source_surface.as_ref());
                     if !placed && attempts < 2 * PLACE_RETRIES {
                         return glib::ControlFlow::Continue;
                     }
@@ -804,7 +868,7 @@ impl App {
             }
             return;
         };
-        let new_note_position = startup.map(|(position, _)| position);
+        let (new_note_position, source) = startup.map_or((None, None), |(position, _, source)| (Some(position), source));
         let title = win.initial_title();
         let app = self.clone();
         let mut attempts = 0;
@@ -817,7 +881,22 @@ impl App {
             let address = client["address"].as_str().unwrap_or_default();
             let saved_position = note.x.zip(note.y);
             let position = saved_position.or_else(|| {
-                new_note_position.and_then(|position| hypr.default_position(&client, position, note.width, note.height))
+                new_note_position.and_then(|position| {
+                    if !app.avoid_overlap() {
+                        return hypr.default_position(&client, position, note.width, note.height);
+                    }
+                    let clients = hypr.clients();
+                    let visible = app.windows();
+                    let origin = source.as_ref().and_then(|id| {
+                        visible.iter().find(|w| w.id() == *id)
+                            .and_then(|w| Hyprland::find_in(&clients, &w.initial_title(), None))
+                    });
+                    let obstacles: Vec<_> = visible.iter().filter(|w| w.id() != note.id && w.window.is_mapped())
+                        .filter_map(|w| Hyprland::find_in(&clients, &w.initial_title(), None))
+                        .filter(|other| other["workspace"]["id"] == client["workspace"]["id"] || other["pinned"] == true)
+                        .map(Hyprland::geometry).collect();
+                    hypr.smart_position(origin.unwrap_or(&client), position, note.width, note.height, &obstacles, origin.map(Hyprland::geometry))
+                })
             });
             if saved_position.is_none()
                 && let Some((x, y)) = position

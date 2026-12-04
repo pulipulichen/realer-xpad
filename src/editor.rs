@@ -39,6 +39,8 @@ fn create_tags(buffer: &gtk::TextBuffer) {
         tag("hr").build(),
         tag("bullet").weight(700).build(),
         tag("checkbox").weight(700).build(),
+        tag("search-hit").background("#fce68a").foreground("#242424").build(),
+        tag("search-current").background("#e89629").foreground("#171717").build(),
     ];
     for t in &tags {
         table.add(t);
@@ -354,6 +356,45 @@ impl MarkdownEditor {
     }
 
     /// Wrap the selection (or insert an empty pair) with `marker`.
+    pub fn search_matches(&self, query: &str, case_sensitive: bool) -> Vec<(i32, i32)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let flags = if case_sensitive { gtk::TextSearchFlags::TEXT_ONLY } else {
+            gtk::TextSearchFlags::TEXT_ONLY | gtk::TextSearchFlags::CASE_INSENSITIVE
+        };
+        let mut iter = self.buffer.start_iter();
+        let mut matches = Vec::new();
+        while let Some((start, end)) = iter.forward_search(query, flags, None) {
+            matches.push((start.offset(), end.offset()));
+            iter = end;
+        }
+        matches
+    }
+
+    pub fn highlight_search(&self, matches: &[(i32, i32)], current: usize, scroll: bool) {
+        let (start, end) = self.buffer.bounds();
+        for name in ["search-hit", "search-current"] {
+            self.buffer.remove_tag_by_name(name, &start, &end);
+        }
+        for (index, &(a, b)) in matches.iter().enumerate() {
+            let name = if index == current { "search-current" } else { "search-hit" };
+            self.buffer.apply_tag_by_name(name, &self.buffer.iter_at_offset(a), &self.buffer.iter_at_offset(b));
+        }
+        if scroll && let Some(&(a, _)) = matches.get(current) {
+            self.edit_view.scroll_to_iter(&mut self.buffer.iter_at_offset(a), 0.1, false, 0.0, 0.0);
+        }
+    }
+
+    pub fn replace_matches(&self, matches: &[(i32, i32)], replacement: &str) {
+        self.buffer.begin_user_action();
+        for &(a, b) in matches.iter().rev() {
+            self.buffer.delete(&mut self.buffer.iter_at_offset(a), &mut self.buffer.iter_at_offset(b));
+            self.buffer.insert(&mut self.buffer.iter_at_offset(a), replacement);
+        }
+        self.buffer.end_user_action();
+    }
+
     pub fn wrap_selection(&self, marker: &str) {
         let buf = &self.buffer;
         let n = marker.chars().count() as i32;

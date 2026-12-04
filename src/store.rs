@@ -28,7 +28,7 @@ const SETTINGS: &str = "settings.conf";
 
 pub const COLORS: [&str; 7] = ["yellow", "peach", "pink", "lavender", "sky", "mint", "graphite"];
 pub const DEFAULT_COLOR: &str = "yellow";
-pub const DEFAULT_SIZE: (i32, i32) = (300, 300);
+pub const DEFAULT_SIZE: (i32, i32) = (300, 200);
 pub const MIN_NOTE_SIZE: (i32, i32) = (230, 140);
 pub const MAX_NOTE_SIZE: i32 = 4096;
 const NOTE_SIZE_SETTING: &str = "new-note-size";
@@ -108,6 +108,55 @@ impl NotePosition {
             ),
         }
     }
+}
+
+/// Find a legal origin using window edges and the preferred anchor. All values use the same units.
+pub fn smart_position(
+    area: (i32, i32, i32, i32),
+    size: (i32, i32),
+    anchor: (i32, i32),
+    obstacles: &[(i32, i32, i32, i32)],
+    gap: i32,
+) -> (i32, i32) {
+    let (ax, ay, aw, ah) = area;
+    let (w, h) = (size.0.min(aw), size.1.min(ah));
+    let max_x = ax + aw - w;
+    let max_y = ay + ah - h;
+    let clamp_x = |x: i32| x.clamp(ax, max_x);
+    let clamp_y = |y: i32| y.clamp(ay, max_y);
+    let mut xs = vec![ax, max_x, clamp_x(anchor.0)];
+    let mut ys = vec![ay, max_y, clamp_y(anchor.1)];
+    for &(x, y, ow, oh) in obstacles {
+        xs.extend([clamp_x(x - w - gap), clamp_x(x + ow + gap), clamp_x(x - w), clamp_x(x + ow)]);
+        ys.extend([clamp_y(y - h - gap), clamp_y(y + oh + gap), clamp_y(y - h), clamp_y(y + oh)]);
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let overlap = |x: i32, y: i32, pad: i32| -> i64 {
+        obstacles
+            .iter()
+            .map(|&(ox, oy, ow, oh)| {
+                let dx = ((x + w).min(ox + ow + pad) - x.max(ox - pad)).max(0);
+                let dy = ((y + h).min(oy + oh + pad) - y.max(oy - pad)).max(0);
+                i64::from(dx) * i64::from(dy)
+            })
+            .sum()
+    };
+    let mut best = (i64::MAX, i64::MAX, i64::MAX, i32::MAX, i32::MAX);
+    let mut result = (clamp_x(anchor.0), clamp_y(anchor.1));
+    for x in xs {
+        for &y in &ys {
+            let distance = i64::from(x - anchor.0).pow(2) + i64::from(y - anchor.1).pow(2);
+            let key = (overlap(x, y, 0), overlap(x, y, gap), distance, (y - anchor.1).abs(), x);
+            if key < best {
+                best = key;
+                result = (x, y);
+            }
+        }
+    }
+    result
 }
 
 pub fn now() -> f64 {
@@ -274,6 +323,14 @@ impl NoteStore {
 
     pub fn set_new_note_size(&self, width: i32, height: i32) -> io::Result<()> {
         self.set_setting(NOTE_SIZE_SETTING, &format!("{width}x{height}"))
+    }
+
+    pub fn avoid_overlap(&self) -> bool {
+        self.setting("avoid-note-overlap").and_then(|value| value.parse().ok()).unwrap_or(true)
+    }
+
+    pub fn rich_copy(&self) -> bool {
+        self.setting("copy-all-format").as_deref() != Some("plain")
     }
 
     pub fn pin_new_notes(&self) -> bool {
@@ -594,6 +651,14 @@ mod tests {
         assert_eq!((note.color.as_str(), note.width, note.pinned, note.visible), ("sky", 280, true, false));
         assert_eq!(note.strokes[0].points, [(1.0, 2.0, 0.5)]);
         assert_eq!(note.text, "- [ ] hi");
+    }
+
+    #[test]
+    fn smart_position_avoids_notes_and_handles_negative_origins() {
+        let area = (-600, 0, 600, 400);
+        let obstacles = [(-300, 200, 300, 200)];
+        assert_eq!(smart_position(area, (200, 100), (-200, 300), &obstacles, 8), (-200, 92));
+        assert_eq!(smart_position(area, (600, 400), (0, 0), &obstacles, 8), (-600, 0));
     }
 
     #[test]

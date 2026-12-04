@@ -391,6 +391,52 @@ pub fn render(source: &str, parsed: &Parsed) -> Rendered {
 }
 
 /// Flip the checkbox at `checkbox` in `source`.
+pub fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub fn clipboard_html(rendered: &Rendered) -> String {
+    let chars: Vec<_> = rendered.text.chars().collect();
+    let mut cuts = vec![0, chars.len()];
+    for span in &rendered.spans {
+        cuts.extend([span.start.min(chars.len()), span.end.min(chars.len())]);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut html = String::from("<div style=\"white-space:pre-wrap\">");
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let mut style = String::new();
+        let mut link = None;
+        for span in rendered.spans.iter().filter(|s| s.start <= a && s.end >= b) {
+            style.push_str(match span.tag {
+                "bold" => "font-weight:bold;",
+                "italic" | "quote" => "font-style:italic;",
+                "strike" | "done" => "text-decoration:line-through;",
+                "code" | "code_block" => "font-family:monospace;",
+                "h1" => "font-size:155%;font-weight:bold;",
+                "h2" => "font-size:130%;font-weight:bold;",
+                "h3" => "font-size:112%;font-weight:bold;",
+                "link" => {
+                    link = span.data.as_deref();
+                    "text-decoration:underline;"
+                }
+                _ => "",
+            });
+        }
+        let text = escape_html(&chars[a..b].iter().collect::<String>()).replace('\n', "<br>");
+        if let Some(url) = link.filter(|url| url.starts_with("https://") || url.starts_with("http://")) {
+            html.push_str(&format!("<a href=\"{}\">", escape_html(url)));
+        }
+        html.push_str(&format!("<span style=\"{style}\">{text}</span>"));
+        if link.is_some_and(|url| url.starts_with("https://") || url.starts_with("http://")) {
+            html.push_str("</a>");
+        }
+    }
+    html.push_str("</div>");
+    html
+}
+
 pub fn toggle_checkbox(source: &str, checkbox: &Checkbox) -> String {
     let mark = if checkbox.checked { ' ' } else { 'x' };
     source.chars().enumerate().map(|(i, c)| if i == checkbox.start + 1 { mark } else { c }).collect()

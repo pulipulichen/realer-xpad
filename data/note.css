@@ -7,7 +7,7 @@ window.note {
 
 window.note .note-header {
   min-height: 34px;
-  padding: 3px 4px 0 4px;
+  padding: 3px 2px 0 2px;
 }
 
 window.note button.note-btn,

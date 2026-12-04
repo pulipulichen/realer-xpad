@@ -323,7 +323,13 @@ pub(crate) struct Placement {
 
 impl Placement {
     /// Wait for the WM to manage the window, then verify its actual bounds after the move.
-    pub(crate) fn advance(&mut self, surface: &gdk::Surface, position: NotePosition) -> bool {
+    pub(crate) fn advance_smart(
+        &mut self,
+        surface: &gdk::Surface,
+        position: NotePosition,
+        others: &[gdk::Surface],
+        source: Option<&gdk::Surface>,
+    ) -> bool {
         use gtk::prelude::*;
 
         let display = surface.display();
@@ -351,7 +357,7 @@ impl Placement {
             let area = match self.area {
                 Some(area) => area,
                 None => {
-                    let Some(monitor) = display.monitor_at_surface(surface) else { return false };
+                    let Some(monitor) = display.monitor_at_surface(source.unwrap_or(surface)) else { return false };
                     scale = monitor.scale_factor().max(1);
                     // A panel can disappear after we read the WM's client list.
                     gdk_x11_display_error_trap_push(display.to_glib_none().0);
@@ -379,7 +385,39 @@ impl Placement {
                 self.corrected = true;
             }
 
-            let target = bounds.target(area, position, 16 * scale);
+            let mut target = bounds.target(area, position, 16 * scale);
+            if !others.is_empty() {
+                let desktop = property(raw, root, c"_NET_CURRENT_DESKTOP".as_ptr())
+                    .and_then(|values| values.first().copied());
+                let read_outer = |other: &gdk::Surface| {
+                    let other_xid = gdk_x11_surface_get_xid(other.to_glib_none().0);
+                    let other_desktop = property(raw, other_xid, c"_NET_WM_DESKTOP".as_ptr())
+                        .and_then(|values| values.first().copied());
+                    if other_desktop.is_some_and(|d| Some(d) != desktop && d as u32 != u32::MAX) {
+                        return None;
+                    }
+                    let client = geometry(raw, other_xid)?;
+                    let extents = |name: &std::ffi::CStr| {
+                        property(raw, other_xid, name.as_ptr()).filter(|v| v.len() >= 4)
+                            .map(|v| std::array::from_fn(|i| v[i].min(32767) as i32))
+                    };
+                    let frame = match extents(c"_NET_FRAME_EXTENTS") {
+                        Some(frame) if frame != [0; 4] => frame,
+                        _ => extents(c"_GTK_FRAME_EXTENTS").map_or([0; 4], |f| f.map(|n| -n)),
+                    };
+                    Some(WindowBounds { client, frame }.outer())
+                };
+                gdk_x11_display_error_trap_push(display.to_glib_none().0);
+                let obstacles: Vec<_> = others.iter().filter_map(read_outer).collect();
+                let origin = source.and_then(read_outer);
+                gdk_x11_display_error_trap_pop_ignored(display.to_glib_none().0);
+                let [left, right, top, bottom] = bounds.frame;
+                let anchor = origin.map_or((target.0 - left, target.1 - top), |r| (r.0, r.1));
+                let size = (target.2 + left + right, target.3 + top + bottom);
+                let (x, y) = crate::store::smart_position(area, size, anchor, &obstacles, 8 * scale);
+                target.0 = x + left;
+                target.1 = y + top;
+            }
             if client == target {
                 return true;
             }
@@ -397,6 +435,31 @@ impl Placement {
             self.requested = Some((bounds, target));
             false
         }
+    }
+}
+
+pub(crate) fn resize_to_fit(surface: &gdk::Surface, width: i32, height: i32) {
+    use gtk::prelude::*;
+    let display = surface.display();
+    if !supports(&display) {
+        return;
+    }
+    unsafe {
+        let raw = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
+        let root = gdk_x11_display_get_xrootwindow(display.to_glib_none().0);
+        let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
+        let Some((x, y, _, _)) = geometry(raw, xid) else { return };
+        let Some(monitor) = display.monitor_at_surface(surface) else { return };
+        let scale = surface.scale_factor().max(1);
+        gdk_x11_display_error_trap_push(display.to_glib_none().0);
+        let area = work_area(raw, root, device_rect(&monitor.geometry(), monitor.scale_factor().max(1)));
+        gdk_x11_display_error_trap_pop_ignored(display.to_glib_none().0);
+        let w = (width * scale).min(area.2);
+        let h = (height * scale).min(area.3);
+        let x = x.clamp(area.0, area.0 + area.2 - w);
+        let y = y.clamp(area.1, area.1 + area.3 - h);
+        let flags = 10 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+        send(raw, root, xid, c"_NET_MOVERESIZE_WINDOW", [flags, x.into(), y.into(), w.into(), h.into()]);
     }
 }
 

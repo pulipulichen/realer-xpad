@@ -96,6 +96,14 @@ pub struct Inner {
     pub pin_btn: gtk::ToggleButton,
     pub tool_bar: gtk::Box,
     pub placeholder: gtk::Label,
+    search: gtk::Box,
+    query: gtk::Entry,
+    replacement: gtk::Entry,
+    replace_row: gtk::Box,
+    case_sensitive: gtk::ToggleButton,
+    search_count: gtk::Label,
+    search_index: std::cell::Cell<usize>,
+    toast: adw::ToastOverlay,
     pub undo_btn: gtk::Button,
     pub redo_btn: gtk::Button,
     /// Text, pen, highlighter, shape and eraser, in the tool row.
@@ -149,7 +157,7 @@ impl NoteWindow {
         // Header: drag handle with controls that fade in on hover.
         let start = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         let new_btn = button("list-add-symbolic", "New note (Ctrl+N)", true);
-        new_btn.set_action_name(Some("app.new-note"));
+        new_btn.set_action_name(Some("win.new-note-beside"));
         start.append(&new_btn);
         let swatch_grid = gtk::FlowBox::builder()
             .max_children_per_line(4)
@@ -184,12 +192,13 @@ impl NoteWindow {
         );
         start.append(&color_btn);
         for (icon, label, action) in [
-            ("rx-font-size-less-symbolic", "Decrease text size (Ctrl + −)", "win.text-smaller"),
-            ("rx-font-size-more-symbolic", "Increase text size (Ctrl + +)", "win.text-larger"),
+            ("edit-find-symbolic", "Find and replace (Ctrl+F)", "win.find"),
+            ("edit-copy-symbolic", "Copy all", "win.copy-all"),
+            ("view-restore-symbolic", "Reset to default note size", "win.reset-size"),
         ] {
-            let zoom = button(icon, label, true);
-            zoom.set_action_name(Some(action));
-            start.append(&zoom);
+            let control = button(icon, label, true);
+            control.set_action_name(Some(action));
+            start.append(&control);
         }
 
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -214,9 +223,10 @@ impl NoteWindow {
         let close_btn = button("window-close-symbolic", "Close note (Ctrl+W)", true);
         end.append(&close_btn);
 
-        let header = gtk::CenterBox::new();
-        header.set_start_widget(Some(&start));
-        header.set_end_widget(Some(&end));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        header.append(&start);
+        header.append(&gtk::Box::builder().hexpand(true).build());
+        header.append(&end);
         header.add_css_class("note-header");
         let handle = gtk::WindowHandle::builder().child(&header).build();
 
@@ -337,11 +347,49 @@ impl NoteWindow {
         body.add_overlay(&placeholder);
         body.add_overlay(&canvas.area);
 
+        let search = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        search.set_visible(false);
+        let find_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let query = gtk::Entry::builder().placeholder_text("Find").width_chars(5).hexpand(true).build();
+        let search_count = gtk::Label::new(Some("0/0"));
+        let case_sensitive = gtk::ToggleButton::with_label("Aa");
+        case_sensitive.set_tooltip_text(Some("Match case"));
+        find_row.append(&query);
+        find_row.append(&search_count);
+        for (icon, label, action) in [
+            ("go-up-symbolic", "Previous match", "win.find-prev"),
+            ("go-down-symbolic", "Next match", "win.find-next"),
+            ("window-close-symbolic", "Close search", "win.find-close"),
+        ] {
+            let b = button(icon, label, false);
+            b.set_action_name(Some(action));
+            find_row.append(&b);
+        }
+        let options = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let expand = gtk::Button::with_label("Replace…");
+        expand.set_action_name(Some("win.find-expand"));
+        options.append(&case_sensitive);
+        options.append(&expand);
+        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        replace_row.set_visible(false);
+        let replacement = gtk::Entry::builder().placeholder_text("Replace with").width_chars(5).hexpand(true).build();
+        replace_row.append(&replacement);
+        for (label, action) in [("One", "win.replace-one"), ("All", "win.replace-all")] {
+            let b = gtk::Button::with_label(label);
+            b.set_action_name(Some(action));
+            replace_row.append(&b);
+        }
+        search.append(&find_row);
+        search.append(&options);
+        search.append(&replace_row);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&handle);
+        content.append(&search);
         content.append(&body);
         content.append(&bar);
-        window.set_content(Some(&content));
+        let toast = adw::ToastOverlay::new();
+        toast.set_child(Some(&content));
+        window.set_content(Some(&toast));
 
         let win = NoteWindow(Rc::new(Inner {
             window,
@@ -353,6 +401,14 @@ impl NoteWindow {
             pin_btn,
             tool_bar: bar,
             placeholder,
+            search,
+            query,
+            replacement,
+            replace_row,
+            case_sensitive,
+            search_count,
+            search_index: Default::default(),
+            toast,
             undo_btn,
             redo_btn,
             tool_buttons,
@@ -534,6 +590,10 @@ impl NoteWindow {
         });
         self.window.add_controller(keys);
 
+        let cb = on(|w| { w.search_index.set(0); w.refresh_search(true); });
+        self.query.connect_changed(move |_| cb());
+        let cb = on(|w| { w.search_index.set(0); w.refresh_search(true); });
+        self.case_sensitive.connect_toggled(move |_| cb());
         self.connect_pictures();
         if can_pin {
             let action = gio::SimpleAction::new("pin-to-top", None);
@@ -557,6 +617,21 @@ impl NoteWindow {
             ("toggle-read", NoteWindow::toggle_read),
             ("text-smaller", |w| w.step_text_size(false)),
             ("text-larger", |w| w.step_text_size(true)),
+            ("new-note-beside", |w| {
+                if let Some(app) = w.app() {
+                    app.new_note_beside(w);
+                }
+            }),
+            ("find", |w| w.open_search(false)),
+            ("find-expand", |w| w.replace_row.set_visible(!w.replace_row.is_visible())),
+            ("find-prev", |w| w.move_search(false)),
+            ("find-next", |w| w.move_search(true)),
+            ("find-close", |w| w.close_search(true)),
+            ("replace-one", |w| w.replace_search(false)),
+            ("replace-all", |w| w.replace_search(true)),
+            ("copy-all", NoteWindow::copy_all),
+            ("reset-size", NoteWindow::reset_size),
+            ("text-reset", NoteWindow::reset_text_size),
             ("copy-image", NoteWindow::copy_picture),
             ("reset-image", |w| w.canvas.reset_selected()),
             ("delete-image", |w| w.canvas.delete_selected()),
@@ -967,6 +1042,10 @@ impl NoteWindow {
         self.note.borrow_mut().text = text;
         self.update_placeholder();
         self.update_title();
+        if self.search.is_visible() {
+            let cb = self.bind(|w| w.refresh_search(false));
+            glib::idle_add_local_once(cb);
+        }
         self.schedule_save();
     }
 
@@ -1004,12 +1083,125 @@ impl NoteWindow {
         }
     }
 
+    fn open_search(&self, replace: bool) {
+        self.set_tool("text", false);
+        self.editor.show_edit(None);
+        self.search.set_visible(true);
+        if replace {
+            self.replace_row.set_visible(true);
+        }
+        self.query.grab_focus();
+        self.refresh_search(true);
+    }
+
+    fn search_matches(&self) -> Vec<(i32, i32)> {
+        self.editor.search_matches(&self.query.text(), self.case_sensitive.is_active())
+    }
+
+    fn refresh_search(&self, scroll: bool) {
+        if !self.search.is_visible() {
+            return;
+        }
+        let matches = self.search_matches();
+        let index = self.search_index.get().min(matches.len().saturating_sub(1));
+        self.search_index.set(index);
+        self.search_count.set_label(&format!("{}/{}", if matches.is_empty() { 0 } else { index + 1 }, matches.len()));
+        self.editor.highlight_search(&matches, index, scroll);
+    }
+
+    fn move_search(&self, next: bool) {
+        let n = self.search_matches().len();
+        if n != 0 {
+            let index = self.search_index.get().min(n - 1);
+            self.search_index.set(if next { (index + 1) % n } else { (index + n - 1) % n });
+        }
+        self.refresh_search(true);
+    }
+
+    fn replace_search(&self, all: bool) {
+        let matches = self.search_matches();
+        let replacement = self.replacement.text();
+        if all {
+            self.editor.replace_matches(&matches, &replacement);
+        } else if let Some(&range) = matches.get(self.search_index.get()) {
+            self.editor.replace_matches(&[range], &replacement);
+        }
+        self.editor.refresh();
+        self.refresh_search(true);
+    }
+
+    fn close_search(&self, focus: bool) {
+        self.search.set_visible(false);
+        self.editor.highlight_search(&[], 0, false);
+        if focus {
+            self.editor.show_edit(None);
+        }
+    }
+
+    fn copy_all(&self) {
+        let text = self.editor.text();
+        let rendered = crate::markdown::render(&text, &crate::markdown::parse(&text));
+        let clipboard = self.window.clipboard();
+        if self.app().is_some_and(|app| app.rich_copy()) {
+            let mut html = crate::markdown::clipboard_html(&rendered);
+            let mut missing_picture = false;
+            for picture in &self.note.borrow().pictures {
+                match std::fs::read(self.canvas.picture_path(picture)) {
+                    Ok(bytes) => {
+                        let encoded = glib::base64_encode(&bytes);
+                        html.push_str(&format!("<img src=\"data:image/png;base64,{encoded}\" alt=\"Note image\">"));
+                    }
+                    Err(_) => missing_picture = true,
+                }
+            }
+            let plain = gdk::ContentProvider::for_value(&rendered.text.to_value());
+            let rich = gdk::ContentProvider::for_bytes("text/html", &glib::Bytes::from_owned(html.into_bytes()));
+            let provider = gdk::ContentProvider::new_union(&[rich, plain]);
+            let message = if clipboard.set_content(Some(&provider)).is_err() {
+                "Could not copy note"
+            } else if missing_picture {
+                "Copied text; some images were unavailable"
+            } else {
+                "Copied all content"
+            };
+            self.toast.add_toast(adw::Toast::new(message));
+        } else {
+            clipboard.set_text(&rendered.text);
+            self.toast.add_toast(adw::Toast::new("Copied all text"));
+        }
+    }
+
+    fn reset_text_size(&self) {
+        if let Some(index) = self.text_scale_index() {
+            self.window.remove_css_class(&theme::note_text_scale_class(index));
+        }
+        self.note.borrow_mut().text_scale = None;
+        self.schedule_save();
+    }
+
+    fn reset_size(&self) {
+        let Some(app) = self.app() else { return };
+        let (width, height) = app.new_note_size();
+        self.window.unfullscreen();
+        self.window.unmaximize();
+        self.window.set_default_size(width, height);
+        if let Some(hypr) = app.hypr() {
+            if let Some(client) = hypr.find(&self.initial_title(), None) {
+                hypr.place(client["address"].as_str().unwrap_or_default(), None, width, height);
+            }
+        } else if let Some(surface) = self.window.surface() {
+            crate::x11::resize_to_fit(&surface, width, height);
+        }
+        self.schedule_save();
+    }
+
     fn on_active_changed(&self) {
         let active = self.window.is_active();
         self.tool_bar.set_visible(active);
         if active {
             return;
         }
+        self.close_search(false);
         let (mode, has_text) = {
             let n = self.note.borrow();
             (n.mode.clone(), !n.text.trim().is_empty())
@@ -1027,6 +1219,19 @@ impl NoteWindow {
         }
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        match key {
+            Key::f | Key::F if ctrl => { self.open_search(false); return true; }
+            Key::h | Key::H if ctrl => { self.open_search(true); return true; }
+            Key::Escape if self.search.is_visible() => { self.close_search(true); return true; }
+            Key::Return | Key::KP_Enter if self.search.is_visible() && (self.query.has_focus() || self.query.is_focus()) => {
+                self.move_search(!shift);
+                return true;
+            }
+            _ => {}
+        }
+        if self.search.is_visible() && (self.query.has_focus() || self.query.is_focus() || self.replacement.has_focus() || self.replacement.is_focus()) {
+            return false;
+        }
         match key {
             Key::v | Key::V if ctrl && !shift => return self.paste_picture(),
             Key::Insert if shift && !ctrl => return self.paste_picture(),
@@ -1234,6 +1439,9 @@ fn menu(can_pin: bool, pin_btn: &gtk::ToggleButton) -> gio::Menu {
     } else {
         section.append(Some("Pin to Top unavailable in this session"), Some("win.pin-to-top"));
     }
+    section.append(Some("Decrease text size"), Some("win.text-smaller"));
+    section.append(Some("Increase text size"), Some("win.text-larger"));
+    section.append(Some("Reset text size"), Some("win.text-reset"));
     section.append(Some("Delete Note"), Some("win.delete"));
     menu.append_section(None, &section);
     menu

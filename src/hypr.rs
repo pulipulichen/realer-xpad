@@ -194,6 +194,18 @@ impl Hyprland {
         width: i32,
         height: i32,
     ) -> Option<(i32, i32)> {
+        self.smart_position(client, position, width, height, &[], None)
+    }
+
+    pub fn smart_position(
+        &self,
+        client: &Value,
+        position: NotePosition,
+        width: i32,
+        height: i32,
+        obstacles: &[(i32, i32, i32, i32)],
+        source: Option<(i32, i32, i32, i32)>,
+    ) -> Option<(i32, i32)> {
         let monitors: Vec<Value> = serde_json::from_str(&self.request("j/monitors").ok()?).ok()?;
         let monitor_id = client["monitor"].as_i64();
         let monitor = monitors
@@ -219,7 +231,8 @@ impl Hyprland {
             monitor_width.saturating_sub(left).saturating_sub(right).max(1),
             monitor_height.saturating_sub(top).saturating_sub(bottom).max(1),
         );
-        Some(position.coordinates(area, width, height, 16))
+        let anchor = source.map_or_else(|| position.coordinates(area, width, height, 16), |r| (r.0, r.1));
+        Some(crate::store::smart_position(area, (width, height), anchor, obstacles, 8))
     }
 }
 
