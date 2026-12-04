@@ -316,7 +316,7 @@ unsafe fn active_window(display: *mut c_void, root: c_ulong) -> c_ulong {
 #[derive(Default)]
 pub(crate) struct Placement {
     sampled: Option<WindowBounds>,
-    requested: Option<(WindowBounds, Rect)>,
+    requested: Option<Rect>,
     area: Option<(Rect, i32)>,
     corrected: bool,
 }
@@ -371,14 +371,15 @@ impl Placement {
                 return false;
             }
 
-            if let Some((before, target)) = self.requested {
+            if let Some(target) = self.requested {
                 let outer = bounds.outer();
-                if intersect(area, outer) == Some(outer) && (bounds != before || client == target) {
+                if intersect(area, outer) == Some(outer) && client == target {
                     return true;
                 }
-                // Only correct a move that landed at the requested origin with a
-                // different size/frame. Leave unrelated moves to the user or WM.
-                if self.corrected || (client.0, client.1) != (target.0, target.1) || bounds == before {
+                // KWin may initially center a transient over its parent and
+                // override the first move request. Retry once, then stop so we
+                // do not keep fighting a later user or compositor move.
+                if self.corrected {
                     return false;
                 }
                 self.corrected = true;
@@ -441,7 +442,7 @@ impl Placement {
                 flags |= 1 << 11;
             }
             send(raw, root, xid, c"_NET_MOVERESIZE_WINDOW", [flags, x.into(), y.into(), width.into(), height.into()]);
-            self.requested = Some((bounds, target));
+            self.requested = Some(target);
             false
         }
     }

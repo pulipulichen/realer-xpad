@@ -491,6 +491,16 @@ fn text_cleanup_actions(c: &Ctx) {
     assert!(dialog.is_visible());
     assert_eq!(win.editor.text(), "\nx = 1 ");
 
+    win.editor.set_text("const url = 'https://example.com'; // comment");
+    syntax.set_selected(1);
+    comments.emit_clicked();
+    assert_eq!(win.editor.text(), "const url = 'https://example.com'; ");
+
+    win.editor.set_text("<p>keep<!-- comment --></p>");
+    syntax.set_selected(2);
+    comments.emit_clicked();
+    assert_eq!(win.editor.text(), "<p>keep</p>");
+
     done.emit_clicked();
     assert!(!dialog.is_visible());
 }

@@ -1766,7 +1766,14 @@ impl SearchDialog {
         let selected = buffer.selection_bounds().map(|(a, b)| buffer.text(&a, &b, false));
         self.close(false);
         *self.target.borrow_mut() = note.weak();
-        self.window.set_transient_for(Some(&note.window));
+        // KWin centers transient dialogs over their parent. On X11, map first
+        // without a transient relationship so the work-area placement request
+        // can put this tool beside the note; restore transiency after placement.
+        if crate::x11::supports(&self.window.display()) {
+            self.window.set_transient_for(None::<&gtk::Window>);
+        } else {
+            self.window.set_transient_for(Some(&note.window));
+        }
         self.window.unmaximize();
         self.window.unfullscreen();
         self.window.set_default_size(420, 220);
@@ -1804,10 +1811,18 @@ impl SearchDialog {
                     std::slice::from_ref(&source),
                     Some(&source),
                 ) {
+                    d.window.set_transient_for(Some(&note.window));
+                    d.sync_pin(&note);
                     return glib::ControlFlow::Break;
                 }
             }
-            if attempts >= 20 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+            if attempts >= 20 {
+                d.window.set_transient_for(Some(&note.window));
+                d.sync_pin(&note);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
         });
     }
 
