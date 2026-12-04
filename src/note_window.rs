@@ -1793,6 +1793,7 @@ impl SearchDialog {
         let generation = self.placement_generation.get();
         let mut placement = crate::x11::Placement::default();
         let mut attempts = 0;
+        let mut transient_set = false;
         glib::timeout_add_local(Duration::from_millis(50), move || {
             let Some(d) = weak.upgrade() else { return glib::ControlFlow::Break };
             if generation != d.placement_generation.get() {
@@ -1811,18 +1812,25 @@ impl SearchDialog {
                     std::slice::from_ref(&source),
                     Some(&source),
                 ) {
+                    if transient_set {
+                        return glib::ControlFlow::Break;
+                    }
+                    // KWin can recenter the window when the transient parent is
+                    // assigned. Re-run placement once after restoring that link.
                     d.window.set_transient_for(Some(&note.window));
                     d.sync_pin(&note);
-                    return glib::ControlFlow::Break;
+                    transient_set = true;
+                    placement = crate::x11::Placement::default();
                 }
             }
-            if attempts >= 20 {
+            if attempts >= 20 && !transient_set {
                 d.window.set_transient_for(Some(&note.window));
                 d.sync_pin(&note);
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
+                transient_set = true;
+                placement = crate::x11::Placement::default();
+                attempts = 0;
             }
+            if attempts >= 20 && transient_set { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
         });
     }
 
