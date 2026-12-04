@@ -410,6 +410,10 @@ fn search_replace_and_reset_size(c: &Ctx) {
     pump(50);
     let dialog = c.app.adw().windows().into_iter().find(|w| w.title().as_deref() == Some("Find and Replace")).unwrap();
     assert!(!dialog.is_modal());
+    assert!(!dialog.is_maximized());
+    assert!(!dialog.is_fullscreen());
+    assert!(!dialog.is_resizable());
+    assert_eq!(dialog.default_size(), (420, 220));
     assert_eq!(dialog.transient_for().as_ref(), Some(win.window.upcast_ref()));
     assert!(
         find_widget(win.window.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Find"))
@@ -446,24 +450,49 @@ fn text_cleanup_actions(c: &Ctx) {
     let original = "\n  **中文**  \n \t\n  next  \n";
     win.editor.set_text(original);
     win.editor.show_edit(None);
-    let action = |name: &str| gtk::prelude::WidgetExt::activate_action(&win.window, name, None).unwrap();
-    action("win.cleanup-blank");
+    gtk::prelude::WidgetExt::activate_action(&win.window, "win.cleanup-open", None).unwrap();
+    pump(50);
+
+    let dialog = c.app.adw().windows().into_iter().find(|w| w.title().as_deref() == Some("Text Cleanup")).unwrap();
+    assert!(dialog.is_modal());
+    assert_eq!(dialog.transient_for().as_ref(), Some(win.window.upcast_ref()));
+
+    let blank = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Remove Blank Lines"))
+        .unwrap();
+    let comments =
+        find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Remove Comments")).unwrap();
+    let trim =
+        find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Trim Each Line")).unwrap();
+    let syntax = find_widget(dialog.upcast_ref(), &|_: &gtk::DropDown| true).unwrap();
+    let done = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Done")).unwrap();
+
+    blank.emit_clicked();
+    assert!(dialog.is_visible(), "cleanup dialog must remain open after an action");
     assert_eq!(win.editor.text(), "  **中文**  \n  next  \n");
     win.editor.buffer.undo();
     assert_eq!(win.editor.text(), original);
     win.editor.buffer.redo();
     assert_eq!(win.editor.text(), "  **中文**  \n  next  \n");
+
     let buf = &win.editor.buffer;
     buf.select_range(&buf.iter_at_offset(0), &buf.iter_at_offset(11));
-    action("win.cleanup-trim");
+    trim.emit_clicked();
+    assert!(dialog.is_visible(), "cleanup dialog must remain open for consecutive actions");
     assert_eq!(win.editor.text(), "**中文**\n  next  \n");
+
     win.save_now();
     assert_eq!(c.app.load_note_from_disk(&win.id()).unwrap().text, win.editor.text());
     assert_eq!(other.editor.text(), "  untouched  ");
+
     win.editor.set_text("# comment\nx = 1 # end");
     buf.place_cursor(&buf.start_iter());
-    action("win.cleanup-hash");
+    syntax.set_selected(0);
+    comments.emit_clicked();
+    assert!(dialog.is_visible());
     assert_eq!(win.editor.text(), "\nx = 1 ");
+
+    done.emit_clicked();
+    assert!(!dialog.is_visible());
 }
 
 fn search_dialog_shared_target_and_replace(c: &Ctx) {

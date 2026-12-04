@@ -103,6 +103,7 @@ pub struct Inner {
     pub placeholder: gtk::Label,
     resize_generation: std::cell::Cell<u32>,
     toast: adw::ToastOverlay,
+    cleanup_dialog: RefCell<Option<Rc<CleanupDialog>>>,
     pub undo_btn: gtk::Button,
     pub redo_btn: gtk::Button,
     /// Text, pen, highlighter, shape and eraser, in the tool row.
@@ -366,6 +367,7 @@ impl NoteWindow {
             placeholder,
             resize_generation: Default::default(),
             toast,
+            cleanup_dialog: RefCell::default(),
             undo_btn,
             redo_btn,
             tool_buttons,
@@ -585,11 +587,7 @@ impl NoteWindow {
             ("copy-all", NoteWindow::copy_all),
             ("reset-size", NoteWindow::reset_size),
             ("text-reset", NoteWindow::reset_text_size),
-            ("cleanup-blank", |w| w.cleanup(crate::cleanup::Cleanup::BlankLines)),
-            ("cleanup-trim", |w| w.cleanup(crate::cleanup::Cleanup::Trim)),
-            ("cleanup-hash", |w| w.cleanup(crate::cleanup::Cleanup::Hash)),
-            ("cleanup-slash", |w| w.cleanup(crate::cleanup::Cleanup::Slash)),
-            ("cleanup-html", |w| w.cleanup(crate::cleanup::Cleanup::Html)),
+            ("cleanup-open", |w| w.open_cleanup()),
             ("copy-image", NoteWindow::copy_picture),
             ("reset-image", |w| w.canvas.reset_selected()),
             ("delete-image", |w| w.canvas.delete_selected()),
@@ -1049,6 +1047,17 @@ impl NoteWindow {
         }
     }
 
+    fn open_cleanup(&self) {
+        let dialog = self.0.cleanup_dialog.borrow_mut().get_or_insert_with(|| CleanupDialog::new(self)).clone();
+        dialog.open();
+    }
+
+    fn close_cleanup(&self, focus: bool) {
+        if let Some(dialog) = self.0.cleanup_dialog.borrow().as_ref() {
+            dialog.close(focus);
+        }
+    }
+
     fn with_search(&self, f: impl FnOnce(&SearchDialog)) {
         if let Some(dialog) = self.app().and_then(|app| app.existing_search_dialog())
             && dialog.targets(self)
@@ -1065,14 +1074,13 @@ impl NoteWindow {
         self.with_search(|d| d.close(focus));
     }
 
-    fn cleanup(&self, operation: crate::cleanup::Cleanup) {
+    fn cleanup(&self, operation: crate::cleanup::Cleanup) -> bool {
         let changed = self.editor.cleanup(operation);
         if self.tool() != "text" {
             self.set_tool("text", false);
         }
         self.editor.show_edit(None);
-        let message = if changed { "Text cleaned up" } else { "No matching text to remove" };
-        self.toast.add_toast(adw::Toast::new(message));
+        changed
     }
 
     fn copy_all(&self) {
@@ -1380,6 +1388,7 @@ impl NoteWindow {
 
     pub fn hide_note(&self) {
         self.close_search(false);
+        self.close_cleanup(false);
         if let Some(app) = self.app() {
             app.sync_geometry(self);
         }
@@ -1391,6 +1400,210 @@ impl NoteWindow {
     pub fn confirm_delete(&self) {
         if let Some(app) = self.app() {
             app.confirm_delete(&self.id(), self.window.upcast_ref());
+        }
+    }
+}
+
+/// A modal text-cleanup window owned by one note. It stays open between actions
+/// so several cleanup operations can be applied in sequence.
+struct CleanupDialog {
+    window: gtk::Window,
+    note: Weak<Inner>,
+    syntax: gtk::DropDown,
+    status: gtk::Label,
+}
+
+impl CleanupDialog {
+    fn new(note: &NoteWindow) -> Rc<Self> {
+        let app = note.app().expect("note has an application");
+        let window = gtk::Window::builder()
+            .application(app.adw())
+            .title("Text Cleanup")
+            .transient_for(&note.window)
+            .modal(true)
+            .default_width(480)
+            .default_height(350)
+            .resizable(false)
+            .build();
+
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(16)
+            .margin_bottom(16)
+            .margin_start(16)
+            .margin_end(16)
+            .build();
+        let intro =
+            gtk::Label::new(Some("Choose one or more operations. Each action is applied immediately to this note."));
+        intro.set_xalign(0.0);
+        intro.set_wrap(true);
+        content.append(&intro);
+
+        let blank_button = gtk::Button::with_label("Remove Blank Lines");
+        content.append(&Self::action_row(
+            "Remove Blank Lines",
+            "Remove empty lines and lines containing only spaces or tabs.",
+            &blank_button,
+        ));
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let syntax = gtk::DropDown::from_strings(&[
+            "Shell / Python / YAML (#)",
+            "C / JavaScript (//, /* */)",
+            "HTML / XML (<!-- -->)",
+        ]);
+        syntax.set_hexpand(true);
+        let comments_button = gtk::Button::with_label("Remove Comments");
+        let comments = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let comments_title = gtk::Label::new(Some("Remove Comments"));
+        comments_title.add_css_class("heading");
+        comments_title.set_xalign(0.0);
+        let comments_description = gtk::Label::new(Some(
+            "Remove comments using the selected syntax. Unsupported or ambiguous constructs are left unchanged.",
+        ));
+        comments_description.set_xalign(0.0);
+        comments_description.set_wrap(true);
+        comments.append(&comments_title);
+        comments.append(&comments_description);
+        let syntax_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        syntax_row.append(&syntax);
+        syntax_row.append(&comments_button);
+        comments.append(&syntax_row);
+        content.append(&comments);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let trim_button = gtk::Button::with_label("Trim Each Line");
+        content.append(&Self::action_row(
+            "Trim Each Line",
+            "Remove leading and trailing whitespace on every line. This also removes code indentation.",
+            &trim_button,
+        ));
+
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        status.set_visible(false);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        status.set_hexpand(true);
+        footer.append(&status);
+        let done = gtk::Button::with_label("Done");
+        done.set_halign(gtk::Align::End);
+        footer.append(&done);
+        content.append(&footer);
+        window.set_child(Some(&content));
+
+        let dialog = Rc::new(Self { window, note: note.weak(), syntax, status });
+
+        let weak = Rc::downgrade(&dialog);
+        blank_button.connect_clicked(move |button| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.apply(crate::cleanup::Cleanup::BlankLines, "Removed blank lines.", "No blank lines to remove.");
+                button.grab_focus();
+            }
+        });
+
+        let weak = Rc::downgrade(&dialog);
+        comments_button.connect_clicked(move |button| {
+            if let Some(dialog) = weak.upgrade() {
+                let (operation, changed, unchanged) = match dialog.syntax.selected() {
+                    1 => (
+                        crate::cleanup::Cleanup::Slash,
+                        "Removed C / JavaScript comments.",
+                        "No supported C / JavaScript comments found.",
+                    ),
+                    2 => (
+                        crate::cleanup::Cleanup::Html,
+                        "Removed HTML / XML comments.",
+                        "No supported HTML / XML comments found.",
+                    ),
+                    _ => (
+                        crate::cleanup::Cleanup::Hash,
+                        "Removed Shell / Python / YAML comments.",
+                        "No supported Shell / Python / YAML comments found.",
+                    ),
+                };
+                dialog.apply(operation, changed, unchanged);
+                button.grab_focus();
+            }
+        });
+
+        let weak = Rc::downgrade(&dialog);
+        trim_button.connect_clicked(move |button| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.apply(
+                    crate::cleanup::Cleanup::Trim,
+                    "Trimmed leading and trailing whitespace.",
+                    "No line-edge whitespace to trim.",
+                );
+                button.grab_focus();
+            }
+        });
+
+        let weak = Rc::downgrade(&dialog);
+        done.connect_clicked(move |_| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.close(true);
+            }
+        });
+
+        let weak = Rc::downgrade(&dialog);
+        dialog.window.connect_close_request(move |_| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.close(true);
+            }
+            glib::Propagation::Stop
+        });
+
+        dialog
+    }
+
+    fn action_row(title: &str, description: &str, button: &gtk::Button) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let labels = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        labels.set_hexpand(true);
+        let title = gtk::Label::new(Some(title));
+        title.add_css_class("heading");
+        title.set_xalign(0.0);
+        let description = gtk::Label::new(Some(description));
+        description.set_xalign(0.0);
+        description.set_wrap(true);
+        labels.append(&title);
+        labels.append(&description);
+        row.append(&labels);
+        button.set_valign(gtk::Align::Center);
+        row.append(button);
+        row
+    }
+
+    fn apply(&self, operation: crate::cleanup::Cleanup, changed: &str, unchanged: &str) {
+        if let Some(note) = self.note.upgrade().map(NoteWindow) {
+            let modified = note.cleanup(operation);
+            self.status.set_label(if modified { changed } else { unchanged });
+            self.status.set_visible(true);
+            self.window.present();
+        } else {
+            self.status.set_label("This note is no longer available.");
+            self.status.set_visible(true);
+            self.window.set_visible(false);
+        }
+    }
+
+    fn open(&self) {
+        self.status.set_label("");
+        self.status.set_visible(false);
+        self.window.unmaximize();
+        self.window.unfullscreen();
+        self.window.present();
+    }
+
+    fn close(&self, focus: bool) {
+        self.window.set_visible(false);
+        if focus && let Some(note) = self.note.upgrade().map(NoteWindow) {
+            if note.window.is_visible() {
+                note.window.present();
+                note.editor.show_edit(None);
+            }
         }
     }
 }
@@ -1416,7 +1629,9 @@ impl SearchDialog {
             .application(app.adw())
             .title("Find and Replace")
             .modal(false)
-            .default_width(340)
+            .default_width(420)
+            .default_height(220)
+            .resizable(false)
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
         content.set_margin_top(12);
@@ -1539,6 +1754,9 @@ impl SearchDialog {
 
     fn open(self: &Rc<Self>, note: &NoteWindow) {
         if self.targets(note) {
+            self.window.unmaximize();
+            self.window.unfullscreen();
+            self.window.set_default_size(420, 220);
             self.window.present();
             self.query.grab_focus();
             return;
@@ -1548,6 +1766,9 @@ impl SearchDialog {
         self.close(false);
         *self.target.borrow_mut() = note.weak();
         self.window.set_transient_for(Some(&note.window));
+        self.window.unmaximize();
+        self.window.unfullscreen();
+        self.window.set_default_size(420, 220);
         self.index.set(0);
         self.status.set_label("");
         note.set_tool("text", false);
@@ -1701,15 +1922,7 @@ fn menu(can_pin: bool, pin_btn: &gtk::ToggleButton) -> gio::Menu {
     section.append(Some("Decrease text size"), Some("win.text-smaller"));
     section.append(Some("Increase text size"), Some("win.text-larger"));
     section.append(Some("Reset text size"), Some("win.text-reset"));
-    let cleanup = gio::Menu::new();
-    cleanup.append(Some("Remove Blank Lines"), Some("win.cleanup-blank"));
-    let comments = gio::Menu::new();
-    comments.append(Some("# (Shell / Python / YAML)"), Some("win.cleanup-hash"));
-    comments.append(Some("// and /* */ (C / JavaScript)"), Some("win.cleanup-slash"));
-    comments.append(Some("<!-- --> (HTML / XML)"), Some("win.cleanup-html"));
-    cleanup.append_submenu(Some("Remove Comments…"), &comments);
-    cleanup.append(Some("Trim Each Line (removes indentation)"), Some("win.cleanup-trim"));
-    section.append_submenu(Some("Text Cleanup"), &cleanup);
+    section.append(Some("Text Cleanup…"), Some("win.cleanup-open"));
     section.append(Some("Delete Note"), Some("win.delete"));
     menu.append_section(None, &section);
     menu
