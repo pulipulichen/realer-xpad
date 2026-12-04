@@ -66,7 +66,27 @@ fn apply_palette(buffer: &gtk::TextBuffer, sw: &Swatch) {
 
 fn apply_spans(buffer: &gtk::TextBuffer, spans: &[markdown::Span], markers: &[markdown::Marker]) {
     let (start, end) = buffer.bounds();
-    buffer.remove_all_tags(&start, &end);
+    // Search highlights belong to the dialog, not to Markdown styling.
+    for name in [
+        "h1",
+        "h2",
+        "h3",
+        "bold",
+        "italic",
+        "strike",
+        "quote",
+        "done",
+        "code",
+        "code_block",
+        "link",
+        "marker",
+        "fence",
+        "hr",
+        "bullet",
+        "checkbox",
+    ] {
+        buffer.remove_tag_by_name(name, &start, &end);
+    }
     let tag = |name: &str, a: usize, b: usize| {
         buffer.apply_tag_by_name(name, &buffer.iter_at_offset(a as i32), &buffer.iter_at_offset(b as i32));
     };

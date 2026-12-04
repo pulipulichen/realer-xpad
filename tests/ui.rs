@@ -408,21 +408,89 @@ fn search_replace_and_reset_size(c: &Ctx) {
     assert_eq!(win.editor.text(), "**中文** 中文 TEST test a.b");
     gtk::prelude::WidgetExt::activate_action(&win.window, "win.find", None).unwrap();
     pump(50);
-    let query = find_widget(win.window.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Find"))
-        .unwrap();
+    let dialog = c.app.adw().windows().into_iter().find(|w| w.title().as_deref() == Some("Find and Replace")).unwrap();
+    assert!(!dialog.is_modal());
+    assert_eq!(dialog.transient_for().as_ref(), Some(win.window.upcast_ref()));
+    assert!(
+        find_widget(win.window.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Find"))
+            .is_none()
+    );
+    let query =
+        find_widget(dialog.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Find")).unwrap();
     query.set_text("中文");
     pump(50);
-    let count = find_widget(win.window.upcast_ref(), &|label: &gtk::Label| label.label() == "1/2").unwrap();
+    let count = find_widget(dialog.upcast_ref(), &|label: &gtk::Label| label.label() == "1/2").unwrap();
     assert!(count.is_visible());
+    assert!(tags_at(&win.editor.buffer, 2).contains(&"search-current".into()));
+    assert!(tags_at(&win.editor.buffer, 7).contains(&"search-hit".into()));
     gtk::prelude::WidgetExt::activate_action(&win.window, "win.find-next", None).unwrap();
     assert_eq!(count.label(), "2/2");
+    gtk::prelude::WidgetExt::activate_action(&win.window, "win.find-next", None).unwrap();
+    assert_eq!(count.label(), "1/2");
     gtk::prelude::WidgetExt::activate_action(&win.window, "win.find-close", None).unwrap();
+    assert!(!dialog.is_visible());
+    assert!(!tags_at(&win.editor.buffer, 2).contains(&"search-current".into()));
     store.set_new_note_size(420, 260).unwrap();
     gtk::prelude::WidgetExt::activate_action(&win.window, "win.reset-size", None).unwrap();
     wait_for("reset size", || win.window.content().is_some_and(|w| (w.width(), w.height()) == (420, 260)));
     win.save_now();
     assert_eq!(store.load(&win.id()).unwrap().width, 420);
     assert_eq!(win.editor.text(), "**中文** 中文 TEST test a.b");
+}
+
+fn search_dialog_shared_target_and_replace(c: &Ctx) {
+    let first = c.new_window();
+    wait_for_focus(&first);
+    first.editor.set_text("alpha alpha");
+    first.editor.show_edit(None);
+    first.editor.buffer.select_range(&first.editor.buffer.iter_at_offset(0), &first.editor.buffer.iter_at_offset(5));
+    let initial_size = (first.window.width(), first.window.height());
+    gtk::prelude::WidgetExt::activate_action(&first.window, "win.find", None).unwrap();
+    pump(100);
+    let dialog = c.app.adw().windows().into_iter().find(|w| w.title().as_deref() == Some("Find and Replace")).unwrap();
+    let query =
+        find_widget(dialog.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Find")).unwrap();
+    let replacement =
+        find_widget(dialog.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Replace with"))
+            .unwrap();
+    let count = find_widget(dialog.upcast_ref(), &|l: &gtk::Label| l.label() == "1/2").unwrap();
+    assert_eq!(query.text(), "alpha");
+    assert_eq!((first.window.width(), first.window.height()), initial_size);
+    assert!(!first.editor.reading());
+    first.editor.set_text("alpha alpha alpha");
+    pump(150);
+    assert_eq!(count.label(), "1/3");
+    assert!(tags_at(&first.editor.buffer, 12).contains(&"search-hit".into()));
+    let second = c.new_window();
+    wait_for_focus(&second);
+    second.editor.set_text("alpha alpha");
+    assert!(dialog.is_visible());
+    assert_eq!(dialog.transient_for().as_ref(), Some(first.window.upcast_ref()));
+    gtk::prelude::WidgetExt::activate_action(&second.window, "win.find", None).unwrap();
+    pump(100);
+    assert_eq!(dialog.transient_for().as_ref(), Some(second.window.upcast_ref()));
+    assert_eq!(c.app.adw().windows().iter().filter(|w| w.title().as_deref() == Some("Find and Replace")).count(), 1);
+    assert!(!tags_at(&first.editor.buffer, 0).contains(&"search-current".into()));
+    query.set_text("alpha");
+    replacement.set_text("beta");
+    let replace = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Replace")).unwrap();
+    let all = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Replace All")).unwrap();
+    replace.emit_clicked();
+    assert_eq!(second.editor.text(), "beta alpha");
+    all.emit_clicked();
+    assert_eq!(second.editor.text(), "beta beta");
+    assert_eq!(first.editor.text(), "alpha alpha alpha");
+    assert_eq!(count.label(), "0/0");
+    assert!(!all.is_sensitive());
+    second.editor.buffer.undo();
+    pump(100);
+    assert_eq!(second.editor.text(), "beta alpha");
+    assert!(all.is_sensitive());
+    query.set_text("");
+    assert!(!replace.is_sensitive());
+    second.hide_note();
+    assert!(!dialog.is_visible());
+    assert!(!tags_at(&second.editor.buffer, 5).contains(&"search-current".into()));
 }
 
 fn toolbar_zoom_changes_only_one_note(c: &Ctx) {
@@ -1319,6 +1387,7 @@ fn main() {
         ("default_size_applies_to_new_notes", default_size_applies_to_new_notes),
         ("preferences_are_shared_and_persist", preferences_are_shared_and_persist),
         ("search_replace_and_reset_size", search_replace_and_reset_size),
+        ("search_dialog_shared_target_and_replace", search_dialog_shared_target_and_replace),
         ("toolbar_zoom_changes_only_one_note", toolbar_zoom_changes_only_one_note),
         ("shapes_are_drawn_by_dragging", shapes_are_drawn_by_dragging),
         ("undo_follows_the_tool", undo_follows_the_tool),

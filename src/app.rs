@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 
 use crate::hypr::Hyprland;
 use crate::manager::Manager;
-use crate::note_window::NoteWindow;
+use crate::note_window::{NoteWindow, SearchDialog};
 use crate::store::{DEFAULT_SIZE, MAX_NOTE_SIZE, MIN_NOTE_SIZE, Note, NotePosition, NoteStore, default_data_dir};
 use crate::{APP_ID, APP_NAME, VERSION, cli, theme, tray, xpad};
 
@@ -29,6 +29,7 @@ pub struct AppInner {
     notes: RefCell<HashMap<String, Rc<RefCell<Note>>>>,
     windows: RefCell<HashMap<String, NoteWindow>>,
     manager: RefCell<Option<Manager>>,
+    search_dialog: RefCell<Option<Rc<SearchDialog>>>,
     preferences: glib::WeakRef<adw::PreferencesWindow>,
     newest_note_window: glib::WeakRef<adw::ApplicationWindow>,
     /// Keeps the app running with every window closed, like xpad, until Quit.
@@ -62,6 +63,7 @@ impl App {
             notes: RefCell::default(),
             windows: RefCell::default(),
             manager: RefCell::default(),
+            search_dialog: RefCell::default(),
             preferences: glib::WeakRef::new(),
             newest_note_window: glib::WeakRef::new(),
             hold: RefCell::default(),
@@ -85,6 +87,14 @@ impl App {
 
     pub fn adw(&self) -> &adw::Application {
         &self.0.app
+    }
+
+    pub(crate) fn search_dialog(&self) -> Rc<SearchDialog> {
+        self.0.search_dialog.borrow_mut().get_or_insert_with(|| SearchDialog::new(self)).clone()
+    }
+
+    pub(crate) fn existing_search_dialog(&self) -> Option<Rc<SearchDialog>> {
+        self.0.search_dialog.borrow().clone()
     }
 
     pub fn hypr(&self) -> Option<Hyprland> {
@@ -242,6 +252,7 @@ impl App {
         let windows = self.windows();
         self.sync_visible_geometry(&windows);
         for win in windows {
+            win.close_search(false);
             win.save_now();
         }
         self.0.tray.borrow_mut().take();
@@ -275,6 +286,7 @@ impl App {
     /// (Re)load all notes from `store`, closing any open windows.
     pub fn load_notes(&self, store: NoteStore) {
         for win in self.windows() {
+            win.close_search(false);
             win.window.destroy();
         }
         self.0.windows.borrow_mut().clear();
@@ -447,6 +459,7 @@ impl App {
         let windows: Vec<_> = self.windows().into_iter().filter(|w| w.window.is_visible()).collect();
         self.sync_visible_geometry(&windows);
         for win in windows {
+            win.close_search(false);
             win.save_now();
             win.window.set_visible(false);
         }
@@ -468,6 +481,7 @@ impl App {
         self.0.notes.borrow_mut().remove(id);
         let win = self.0.windows.borrow_mut().remove(id);
         if let Some(win) = win {
+            win.close_search(false);
             win.window.destroy();
         }
         self.changed();

@@ -101,13 +101,6 @@ pub struct Inner {
     pub pin_btn: gtk::ToggleButton,
     pub tool_bar: gtk::Box,
     pub placeholder: gtk::Label,
-    search: gtk::Box,
-    query: gtk::Entry,
-    replacement: gtk::Entry,
-    replace_row: gtk::Box,
-    case_sensitive: gtk::ToggleButton,
-    search_count: gtk::Label,
-    search_index: std::cell::Cell<usize>,
     resize_generation: std::cell::Cell<u32>,
     toast: adw::ToastOverlay,
     pub undo_btn: gtk::Button,
@@ -353,44 +346,8 @@ impl NoteWindow {
         body.add_overlay(&placeholder);
         body.add_overlay(&canvas.area);
 
-        let search = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        search.set_visible(false);
-        let find_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        let query = gtk::Entry::builder().placeholder_text("Find").width_chars(5).hexpand(true).build();
-        let search_count = gtk::Label::new(Some("0/0"));
-        let case_sensitive = gtk::ToggleButton::with_label("Aa");
-        case_sensitive.set_tooltip_text(Some("Match case"));
-        find_row.append(&query);
-        find_row.append(&search_count);
-        for (icon, label, action) in [
-            ("go-up-symbolic", "Previous match", "win.find-prev"),
-            ("go-down-symbolic", "Next match", "win.find-next"),
-            ("window-close-symbolic", "Close search", "win.find-close"),
-        ] {
-            let b = button(icon, label, false);
-            b.set_action_name(Some(action));
-            find_row.append(&b);
-        }
-        let options = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        let expand = gtk::Button::with_label("Replace…");
-        expand.set_action_name(Some("win.find-expand"));
-        options.append(&case_sensitive);
-        options.append(&expand);
-        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        replace_row.set_visible(false);
-        let replacement = gtk::Entry::builder().placeholder_text("Replace with").width_chars(5).hexpand(true).build();
-        replace_row.append(&replacement);
-        for (label, action) in [("One", "win.replace-one"), ("All", "win.replace-all")] {
-            let b = gtk::Button::with_label(label);
-            b.set_action_name(Some(action));
-            replace_row.append(&b);
-        }
-        search.append(&find_row);
-        search.append(&options);
-        search.append(&replace_row);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&handle);
-        content.append(&search);
         content.append(&body);
         content.append(&bar);
         let toast = adw::ToastOverlay::new();
@@ -407,13 +364,6 @@ impl NoteWindow {
             pin_btn,
             tool_bar: bar,
             placeholder,
-            search,
-            query,
-            replacement,
-            replace_row,
-            case_sensitive,
-            search_count,
-            search_index: Default::default(),
             resize_generation: Default::default(),
             toast,
             undo_btn,
@@ -597,16 +547,6 @@ impl NoteWindow {
         });
         self.window.add_controller(keys);
 
-        let cb = on(|w| {
-            w.search_index.set(0);
-            w.refresh_search(true);
-        });
-        self.query.connect_changed(move |_| cb());
-        let cb = on(|w| {
-            w.search_index.set(0);
-            w.refresh_search(true);
-        });
-        self.case_sensitive.connect_toggled(move |_| cb());
         self.connect_pictures();
         if can_pin {
             let action = gio::SimpleAction::new("pin-to-top", None);
@@ -635,20 +575,13 @@ impl NoteWindow {
                     app.new_note_beside(w);
                 }
             }),
-            ("find-toggle", |w| {
-                if w.search.is_visible() {
-                    w.close_search(true);
-                } else {
-                    w.open_search(false);
-                }
-            }),
-            ("find", |w| w.open_search(false)),
-            ("find-expand", |w| w.replace_row.set_visible(!w.replace_row.is_visible())),
-            ("find-prev", |w| w.move_search(false)),
-            ("find-next", |w| w.move_search(true)),
+            ("find-toggle", |w| w.open_search()),
+            ("find", |w| w.open_search()),
+            ("find-prev", |w| w.with_search(|d| d.navigate(false))),
+            ("find-next", |w| w.with_search(|d| d.navigate(true))),
             ("find-close", |w| w.close_search(true)),
-            ("replace-one", |w| w.replace_search(false)),
-            ("replace-all", |w| w.replace_search(true)),
+            ("replace-one", |w| w.with_search(|d| d.replace(false))),
+            ("replace-all", |w| w.with_search(|d| d.replace(true))),
             ("copy-all", NoteWindow::copy_all),
             ("reset-size", NoteWindow::reset_size),
             ("text-reset", NoteWindow::reset_text_size),
@@ -961,6 +894,7 @@ impl NoteWindow {
         self.canvas.area.set_can_target(drawing);
         self.ink_btn.set_sensitive(drawing && tool != "eraser");
         if drawing {
+            self.close_search(false);
             self.editor.show_read();
         } else if !initial {
             self.editor.show_edit(None);
@@ -1043,6 +977,7 @@ impl NoteWindow {
         if self.editor.reading() {
             self.editor.show_edit(None);
         } else {
+            self.close_search(false);
             self.editor.show_read();
         }
     }
@@ -1062,8 +997,8 @@ impl NoteWindow {
         self.note.borrow_mut().text = text;
         self.update_placeholder();
         self.update_title();
-        if self.search.is_visible() {
-            let cb = self.bind(|w| w.refresh_search(false));
+        if self.search_open() {
+            let cb = self.bind(|w| w.with_search(|d| d.refresh(false)));
             glib::idle_add_local_once(cb);
         }
         self.schedule_save();
@@ -1103,62 +1038,26 @@ impl NoteWindow {
         }
     }
 
-    fn open_search(&self, replace: bool) {
-        self.set_tool("text", false);
-        self.editor.show_edit(None);
-        self.search.set_visible(true);
-        if replace {
-            self.replace_row.set_visible(true);
+    fn open_search(&self) {
+        if let Some(app) = self.app() {
+            app.search_dialog().open(self);
         }
-        self.query.grab_focus();
-        self.refresh_search(true);
     }
 
-    fn search_matches(&self) -> Vec<(i32, i32)> {
-        self.editor.search_matches(&self.query.text(), self.case_sensitive.is_active())
+    fn with_search(&self, f: impl FnOnce(&SearchDialog)) {
+        if let Some(dialog) = self.app().and_then(|app| app.existing_search_dialog())
+            && dialog.targets(self)
+        {
+            f(&dialog);
+        }
     }
 
-    fn refresh_search(&self, scroll: bool) {
-        if !self.search.is_visible() {
-            return;
-        }
-        let matches = self.search_matches();
-        let index = self.search_index.get().min(matches.len().saturating_sub(1));
-        self.search_index.set(index);
-        self.search_count.set_label(&format!("{}/{}", if matches.is_empty() { 0 } else { index + 1 }, matches.len()));
-        self.editor.highlight_search(&matches, index, scroll);
+    fn search_open(&self) -> bool {
+        self.app().and_then(|app| app.existing_search_dialog()).is_some_and(|d| d.targets(self))
     }
 
-    fn move_search(&self, next: bool) {
-        let n = self.search_matches().len();
-        if n != 0 {
-            let index = self.search_index.get().min(n - 1);
-            self.search_index.set(if next { (index + 1) % n } else { (index + n - 1) % n });
-        }
-        self.refresh_search(true);
-    }
-
-    fn replace_search(&self, all: bool) {
-        let matches = self.search_matches();
-        let replacement = self.replacement.text();
-        if all {
-            self.editor.replace_matches(&matches, &replacement);
-        } else if let Some(&range) = matches.get(self.search_index.get()) {
-            self.editor.replace_matches(&[range], &replacement);
-            let after = range.0 + replacement.chars().count() as i32;
-            let next = self.search_matches().iter().position(|&(start, _)| start >= after).unwrap_or(0);
-            self.search_index.set(next);
-        }
-        self.editor.refresh();
-        self.refresh_search(true);
-    }
-
-    fn close_search(&self, focus: bool) {
-        self.search.set_visible(false);
-        self.editor.highlight_search(&[], 0, false);
-        if focus {
-            self.editor.show_edit(None);
-        }
+    pub(crate) fn close_search(&self, focus: bool) {
+        self.with_search(|d| d.close(focus));
     }
 
     fn copy_all(&self) {
@@ -1264,20 +1163,14 @@ impl NoteWindow {
         if active {
             return;
         }
-        self.close_search(false);
         let (mode, has_text) = {
             let n = self.note.borrow();
             (n.mode.clone(), !n.text.trim().is_empty())
         };
-        if mode == "text" && has_text {
+        if mode == "text" && has_text && !self.search_open() {
             self.editor.show_read();
         }
         self.save_now();
-    }
-
-    fn entry_focused(&self, entry: &gtk::Entry) -> bool {
-        gtk::prelude::GtkWindowExt::focus(&self.window)
-            .is_some_and(|focus| focus == *entry.upcast_ref::<gtk::Widget>() || focus.is_ancestor(entry))
     }
 
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> bool {
@@ -1289,25 +1182,18 @@ impl NoteWindow {
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         match key {
             Key::f | Key::F if ctrl => {
-                self.open_search(false);
+                self.open_search();
                 return true;
             }
             Key::h | Key::H if ctrl => {
-                self.open_search(true);
+                self.open_search();
                 return true;
             }
-            Key::Escape if self.search.is_visible() => {
+            Key::Escape if self.search_open() => {
                 self.close_search(true);
                 return true;
             }
-            Key::Return | Key::KP_Enter if self.search.is_visible() && self.entry_focused(&self.query) => {
-                self.move_search(!shift);
-                return true;
-            }
             _ => {}
-        }
-        if self.search.is_visible() && (self.entry_focused(&self.query) || self.entry_focused(&self.replacement)) {
-            return false;
         }
         match key {
             Key::v | Key::V if ctrl && !shift => return self.paste_picture(),
@@ -1388,6 +1274,7 @@ impl NoteWindow {
         if let Some(app) = self.app() {
             app.apply_pin(self);
         }
+        self.with_search(|d| d.sync_pin(self));
         self.schedule_save();
     }
 
@@ -1477,6 +1364,7 @@ impl NoteWindow {
     }
 
     pub fn hide_note(&self) {
+        self.close_search(false);
         if let Some(app) = self.app() {
             app.sync_geometry(self);
         }
@@ -1488,6 +1376,285 @@ impl NoteWindow {
     pub fn confirm_delete(&self) {
         if let Some(app) = self.app() {
             app.confirm_delete(&self.id(), self.window.upcast_ref());
+        }
+    }
+}
+
+/// One reusable, non-modal search window per application. The target is weak:
+/// neither the dialog nor its signal handlers keep a deleted note alive.
+pub(crate) struct SearchDialog {
+    window: gtk::Window,
+    target: RefCell<Weak<Inner>>,
+    query: gtk::Entry,
+    replacement: gtk::Entry,
+    case_sensitive: gtk::CheckButton,
+    count: gtk::Label,
+    status: gtk::Label,
+    controls: [gtk::Button; 4],
+    index: std::cell::Cell<usize>,
+    placement_generation: std::cell::Cell<u32>,
+}
+
+impl SearchDialog {
+    pub(crate) fn new(app: &App) -> Rc<Self> {
+        let window = gtk::Window::builder()
+            .application(app.adw())
+            .title("Find and Replace")
+            .modal(false)
+            .default_width(340)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(12);
+        content.set_margin_bottom(12);
+        content.set_margin_start(12);
+        content.set_margin_end(12);
+        let query = gtk::Entry::builder().placeholder_text("Find").hexpand(true).build();
+        let replacement = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
+        let count = gtk::Label::new(Some("0/0"));
+        count.update_property(&[gtk::accessible::Property::Label("Current match / total matches")]);
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        let case_sensitive = gtk::CheckButton::with_label("Match case");
+        let previous = gtk::Button::from_icon_name("go-up-symbolic");
+        previous.set_tooltip_text(Some("Previous match (Shift+Enter)"));
+        let next = gtk::Button::from_icon_name("go-down-symbolic");
+        next.set_tooltip_text(Some("Next match (Enter)"));
+        let replace = gtk::Button::with_label("Replace");
+        let replace_all = gtk::Button::with_label("Replace All");
+        let close = gtk::Button::with_label("Close");
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        navigation.append(&previous);
+        navigation.append(&next);
+        navigation.append(&count);
+        navigation.append(&case_sensitive);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.append(&replace);
+        actions.append(&replace_all);
+        actions.append(&close);
+        content.append(&query);
+        content.append(&navigation);
+        content.append(&replacement);
+        content.append(&actions);
+        content.append(&status);
+        window.set_child(Some(&content));
+        let dialog = Rc::new(Self {
+            window,
+            target: RefCell::default(),
+            query,
+            replacement,
+            case_sensitive,
+            count,
+            status,
+            controls: [previous, next, replace, replace_all],
+            index: Default::default(),
+            placement_generation: Default::default(),
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.query.connect_changed(move |_| {
+            if let Some(d) = weak.upgrade() {
+                d.index.set(0);
+                d.status.set_label("");
+                d.refresh(true);
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.case_sensitive.connect_toggled(move |_| {
+            if let Some(d) = weak.upgrade() {
+                d.index.set(0);
+                d.status.set_label("");
+                d.refresh(true);
+            }
+        });
+        for (button, action) in dialog.controls.iter().zip([
+            (|d: &Self| d.navigate(false)) as fn(&Self),
+            |d| d.navigate(true),
+            |d| d.replace(false),
+            |d| d.replace(true),
+        ]) {
+            let weak = Rc::downgrade(&dialog);
+            button.connect_clicked(move |_| {
+                if let Some(d) = weak.upgrade() {
+                    action(&d);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&dialog);
+        close.connect_clicked(move |_| {
+            if let Some(d) = weak.upgrade() {
+                d.close(true);
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.window.connect_close_request(move |_| {
+            if let Some(d) = weak.upgrade() {
+                d.close(true);
+            }
+            glib::Propagation::Stop
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&dialog);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(d) = weak.upgrade() else { return glib::Propagation::Proceed };
+            match key {
+                gdk::Key::Escape => d.close(true),
+                gdk::Key::Return | gdk::Key::KP_Enter
+                    if gtk::prelude::GtkWindowExt::focus(&d.window).is_some_and(|focus| {
+                        focus == *d.query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&d.query)
+                    }) =>
+                {
+                    d.navigate(!state.contains(gdk::ModifierType::SHIFT_MASK))
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        dialog.window.add_controller(keys);
+        dialog
+    }
+
+    fn target(&self) -> Option<NoteWindow> {
+        self.target.borrow().upgrade().map(NoteWindow)
+    }
+
+    fn targets(&self, note: &NoteWindow) -> bool {
+        self.target().is_some_and(|w| Rc::ptr_eq(&w.0, &note.0))
+    }
+
+    fn open(self: &Rc<Self>, note: &NoteWindow) {
+        if self.targets(note) {
+            self.window.present();
+            self.query.grab_focus();
+            return;
+        }
+        let buffer = if note.editor.reading() { note.editor.read_view.buffer() } else { note.editor.buffer.clone() };
+        let selected = buffer.selection_bounds().map(|(a, b)| buffer.text(&a, &b, false));
+        self.close(false);
+        *self.target.borrow_mut() = note.weak();
+        self.window.set_transient_for(Some(&note.window));
+        self.index.set(0);
+        self.status.set_label("");
+        note.set_tool("text", false);
+        if let Some(text) = selected {
+            self.query.set_text(&text);
+        }
+        self.window.present();
+        self.query.grab_focus();
+        self.refresh(true);
+        self.sync_pin(note);
+        // Native Wayland lets the compositor position a transient; X11 exposes
+        // work-area and actual window geometry so we can explicitly avoid overlap.
+        let weak = Rc::downgrade(self);
+        let generation = self.placement_generation.get();
+        let mut placement = crate::x11::Placement::default();
+        let mut attempts = 0;
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(d) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if generation != d.placement_generation.get() {
+                return glib::ControlFlow::Break;
+            }
+            let Some(note) = d.target() else { return glib::ControlFlow::Break };
+            attempts += 1;
+            if let (Some(surface), Some(source)) = (d.window.surface(), note.window.surface()) {
+                if !crate::x11::supports(&surface.display()) {
+                    return glib::ControlFlow::Break;
+                }
+                d.sync_pin(&note);
+                if placement.advance_smart(
+                    &surface,
+                    crate::store::NotePosition::Center,
+                    std::slice::from_ref(&source),
+                    Some(&source),
+                ) {
+                    return glib::ControlFlow::Break;
+                }
+            }
+            if attempts >= 20 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+    }
+
+    fn sync_pin(&self, note: &NoteWindow) {
+        if let Some(surface) = self.window.surface() {
+            crate::x11::set_above(&surface, note.note.borrow().pinned);
+        }
+    }
+
+    fn matches(&self, note: &NoteWindow) -> Vec<(i32, i32)> {
+        note.editor.search_matches(&self.query.text(), self.case_sensitive.is_active())
+    }
+
+    fn refresh(&self, scroll: bool) {
+        let Some(note) = self.target() else { return };
+        let matches = self.matches(&note);
+        let index = self.index.get().min(matches.len().saturating_sub(1));
+        self.index.set(index);
+        self.count.set_label(&format!("{}/{}", if matches.is_empty() { 0 } else { index + 1 }, matches.len()));
+        for button in &self.controls {
+            button.set_sensitive(!matches.is_empty());
+        }
+        self.count.set_tooltip_text(Some(if matches.is_empty() {
+            "No matches"
+        } else {
+            "Current match / total matches"
+        }));
+        if matches.is_empty() && self.status.label().is_empty() && !self.query.text().is_empty() {
+            self.status.set_label("No matches");
+        } else if !matches.is_empty() && self.status.label() == "No matches" {
+            self.status.set_label("");
+        }
+        note.editor.highlight_search(&matches, index, scroll);
+    }
+
+    fn navigate(&self, next: bool) {
+        let Some(note) = self.target() else { return };
+        let n = self.matches(&note).len();
+        if n != 0 {
+            let index = self.index.get().min(n - 1);
+            self.index.set(if next { (index + 1) % n } else { (index + n - 1) % n });
+        }
+        self.refresh(true);
+    }
+
+    fn replace(&self, all: bool) {
+        let Some(note) = self.target() else { return };
+        let matches = self.matches(&note);
+        if matches.is_empty() {
+            return;
+        }
+        let replacement = self.replacement.text();
+        let replaced = if all {
+            note.editor.replace_matches(&matches, &replacement);
+            self.index.set(0);
+            matches.len()
+        } else if let Some(&range) = matches.get(self.index.get()) {
+            note.editor.replace_matches(&[range], &replacement);
+            let after = range.0 + replacement.chars().count() as i32;
+            let next = self.matches(&note).iter().position(|&(start, _)| start >= after).unwrap_or(0);
+            self.index.set(next);
+            1
+        } else {
+            0
+        };
+        note.editor.refresh();
+        self.refresh(true);
+        self.status.set_label(&format!("Replaced {replaced} matches"));
+    }
+
+    fn close(&self, focus: bool) {
+        self.placement_generation.set(self.placement_generation.get().wrapping_add(1));
+        let note = self.target();
+        *self.target.borrow_mut() = Weak::new();
+        self.window.set_visible(false);
+        self.window.set_transient_for(None::<&gtk::Window>);
+        if let Some(note) = note {
+            note.editor.highlight_search(&[], 0, false);
+            if focus && note.window.is_visible() {
+                note.window.present();
+                note.editor.show_edit(None);
+            } else if !note.window.is_active() && !note.editor.text().trim().is_empty() {
+                note.editor.show_read();
+            }
         }
     }
 }
