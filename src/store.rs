@@ -117,6 +117,7 @@ pub fn smart_position(
     anchor: (i32, i32),
     obstacles: &[(i32, i32, i32, i32)],
     gap: i32,
+    prefer_same_row: bool,
 ) -> (i32, i32) {
     let (ax, ay, aw, ah) = area;
     let (w, h) = (size.0.min(aw), size.1.min(ah));
@@ -144,12 +145,15 @@ pub fn smart_position(
             })
             .sum()
     };
-    let mut best = (i64::MAX, i64::MAX, i64::MAX, i32::MAX, i32::MAX);
+    let mut best = (i64::MAX, i64::MAX, true, i64::MAX, i32::MAX, i32::MAX);
     let mut result = (clamp_x(anchor.0), clamp_y(anchor.1));
     for x in xs {
         for &y in &ys {
             let distance = i64::from(x - anchor.0).pow(2) + i64::from(y - anchor.1).pow(2);
-            let key = (overlap(x, y, 0), overlap(x, y, gap), distance, (y - anchor.1).abs(), x);
+            let covered = overlap(x, y, 0);
+            let padded = if covered == 0 { overlap(x, y, gap) } else { 0 };
+            let other_row = covered == 0 && padded == 0 && prefer_same_row && y != clamp_y(anchor.1);
+            let key = (covered, padded, other_row, distance, (y - anchor.1).abs(), x);
             if key < best {
                 best = key;
                 result = (x, y);
@@ -657,8 +661,31 @@ mod tests {
     fn smart_position_avoids_notes_and_handles_negative_origins() {
         let area = (-600, 0, 600, 400);
         let obstacles = [(-300, 200, 300, 200)];
-        assert_eq!(smart_position(area, (200, 100), (-200, 300), &obstacles, 8), (-200, 92));
-        assert_eq!(smart_position(area, (600, 400), (0, 0), &obstacles, 8), (-600, 0));
+        assert_eq!(smart_position(area, (200, 100), (-200, 300), &obstacles, 8, false), (-200, 92));
+        assert_eq!(smart_position(area, (600, 400), (0, 0), &obstacles, 8, false), (-600, 0));
+    }
+
+    #[test]
+    fn bottom_right_prefers_left_and_full_area_minimizes_overlap() {
+        let area = (0, 0, 1000, 600);
+        let obstacles = [(684, 384, 300, 200)];
+        assert_eq!(smart_position(area, (300, 200), (684, 384), &obstacles, 8, true), (376, 384));
+        let obstacles = [(0, 0, 100, 100), (80, 0, 20, 100)];
+        assert_eq!(smart_position((0, 0, 100, 100), (50, 100), (50, 0), &obstacles, 8, true), (30, 0));
+    }
+
+    #[test]
+    fn new_settings_defaults_and_persist() {
+        let (_dir, store) = store();
+        assert_eq!(store.new_note_size(), (300, 200));
+        assert!(store.avoid_overlap());
+        assert!(store.rich_copy());
+        store.set_setting("avoid-note-overlap", "false").unwrap();
+        store.set_setting("copy-all-format", "plain").unwrap();
+        store.set_new_note_size(420, 260).unwrap();
+        assert!(!store.avoid_overlap());
+        assert!(!store.rich_copy());
+        assert_eq!(store.new_note_size(), (420, 260));
     }
 
     #[test]

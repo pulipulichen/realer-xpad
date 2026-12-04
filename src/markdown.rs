@@ -685,6 +685,17 @@ mod tests {
     }
 
     #[test]
+    fn rich_clipboard_contains_styles_links_and_escaped_text() {
+        let rendered = rendered("**中文** [link](https://example.com) <tag>");
+        let html = clipboard_html(&rendered);
+        assert!(html.contains("font-weight:bold;"));
+        assert!(html.contains("中文"));
+        assert!(html.contains("href=\"https://example.com\""));
+        assert!(html.contains("&lt;tag&gt;"));
+        assert!(!html.contains("**"));
+    }
+
+    #[test]
     fn list_continuation() {
         assert_eq!(continue_list("- item").as_deref(), Some("- "));
         assert_eq!(continue_list("  * nested").as_deref(), Some("  * "));

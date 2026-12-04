@@ -360,7 +360,9 @@ impl MarkdownEditor {
         if query.is_empty() {
             return Vec::new();
         }
-        let flags = if case_sensitive { gtk::TextSearchFlags::TEXT_ONLY } else {
+        let flags = if case_sensitive {
+            gtk::TextSearchFlags::TEXT_ONLY
+        } else {
             gtk::TextSearchFlags::TEXT_ONLY | gtk::TextSearchFlags::CASE_INSENSITIVE
         };
         let mut iter = self.buffer.start_iter();

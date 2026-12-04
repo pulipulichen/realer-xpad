@@ -333,7 +333,11 @@ impl App {
         self.window_for_with_position(id, None)
     }
 
-    fn window_for_with_position(&self, id: &str, new_note_position: Option<(NotePosition, Option<String>)>) -> Option<NoteWindow> {
+    fn window_for_with_position(
+        &self,
+        id: &str,
+        new_note_position: Option<(NotePosition, Option<String>)>,
+    ) -> Option<NoteWindow> {
         if let Some(win) = self.0.windows.borrow().get(id) {
             return Some(win.clone());
         }
@@ -814,7 +818,11 @@ impl App {
 
     // -- Hyprland -------------------------------------------------------
 
-    fn on_note_mapped(&self, id: &str, startup: Option<(NotePosition, Option<crate::x11::Activation>, Option<String>)>) {
+    fn on_note_mapped(
+        &self,
+        id: &str,
+        startup: Option<(NotePosition, Option<crate::x11::Activation>, Option<String>)>,
+    ) {
         let Some(win) = self.0.windows.borrow().get(id).cloned() else { return };
         let Some(hypr) = self.hypr() else {
             if let Some((position, Some(activation), source)) = startup
@@ -839,10 +847,16 @@ impl App {
                             if !app.avoid_overlap() {
                                 return (Vec::new(), None);
                             }
-                            let others = app.windows().into_iter().filter_map(|w| {
-                                (w.window != window && w.window.is_mapped()).then(|| w.window.surface()).flatten()
-                            }).collect();
-                            let origin = source.as_ref().and_then(|id| app.0.windows.borrow().get(id).cloned())
+                            let others = app
+                                .windows()
+                                .into_iter()
+                                .filter_map(|w| {
+                                    (w.window != window && w.window.is_mapped()).then(|| w.window.surface()).flatten()
+                                })
+                                .collect();
+                            let origin = source
+                                .as_ref()
+                                .and_then(|id| app.0.windows.borrow().get(id).cloned())
                                 .and_then(|w| w.window.surface());
                             (others, origin)
                         },
@@ -868,7 +882,8 @@ impl App {
             }
             return;
         };
-        let (new_note_position, source) = startup.map_or((None, None), |(position, _, source)| (Some(position), source));
+        let (new_note_position, source) =
+            startup.map_or((None, None), |(position, _, source)| (Some(position), source));
         let title = win.initial_title();
         let app = self.clone();
         let mut attempts = 0;
@@ -888,14 +903,28 @@ impl App {
                     let clients = hypr.clients();
                     let visible = app.windows();
                     let origin = source.as_ref().and_then(|id| {
-                        visible.iter().find(|w| w.id() == *id)
+                        visible
+                            .iter()
+                            .find(|w| w.id() == *id)
                             .and_then(|w| Hyprland::find_in(&clients, &w.initial_title(), None))
                     });
-                    let obstacles: Vec<_> = visible.iter().filter(|w| w.id() != note.id && w.window.is_mapped())
+                    let obstacles: Vec<_> = visible
+                        .iter()
+                        .filter(|w| w.id() != note.id && w.window.is_mapped())
                         .filter_map(|w| Hyprland::find_in(&clients, &w.initial_title(), None))
-                        .filter(|other| other["workspace"]["id"] == client["workspace"]["id"] || other["pinned"] == true)
-                        .map(Hyprland::geometry).collect();
-                    hypr.smart_position(origin.unwrap_or(&client), position, note.width, note.height, &obstacles, origin.map(Hyprland::geometry))
+                        .filter(|other| {
+                            other["workspace"]["id"] == client["workspace"]["id"] || other["pinned"] == true
+                        })
+                        .map(Hyprland::geometry)
+                        .collect();
+                    hypr.smart_position(
+                        origin.unwrap_or(&client),
+                        position,
+                        note.width,
+                        note.height,
+                        &obstacles,
+                        origin.map(Hyprland::geometry),
+                    )
                 })
             });
             if saved_position.is_none()

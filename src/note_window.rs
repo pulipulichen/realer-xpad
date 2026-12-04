@@ -67,7 +67,12 @@ fn note_btn<W: IsA<gtk::Widget>>(widget: W, reveal: bool) -> W {
 }
 
 fn button(icon: &str, tooltip: &str, reveal: bool) -> gtk::Button {
-    note_btn(gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).valign(gtk::Align::Center).build(), reveal)
+    let button = note_btn(
+        gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).valign(gtk::Align::Center).build(),
+        reveal,
+    );
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+    button
 }
 
 fn toggle(icon: &str, tooltip: &str, reveal: bool) -> gtk::ToggleButton {
@@ -192,7 +197,7 @@ impl NoteWindow {
         );
         start.append(&color_btn);
         for (icon, label, action) in [
-            ("edit-find-symbolic", "Find and replace (Ctrl+F)", "win.find"),
+            ("edit-find-symbolic", "Find and replace (Ctrl+F)", "win.find-toggle"),
             ("edit-copy-symbolic", "Copy all", "win.copy-all"),
             ("view-restore-symbolic", "Reset to default note size", "win.reset-size"),
         ] {
@@ -590,9 +595,15 @@ impl NoteWindow {
         });
         self.window.add_controller(keys);
 
-        let cb = on(|w| { w.search_index.set(0); w.refresh_search(true); });
+        let cb = on(|w| {
+            w.search_index.set(0);
+            w.refresh_search(true);
+        });
         self.query.connect_changed(move |_| cb());
-        let cb = on(|w| { w.search_index.set(0); w.refresh_search(true); });
+        let cb = on(|w| {
+            w.search_index.set(0);
+            w.refresh_search(true);
+        });
         self.case_sensitive.connect_toggled(move |_| cb());
         self.connect_pictures();
         if can_pin {
@@ -620,6 +631,13 @@ impl NoteWindow {
             ("new-note-beside", |w| {
                 if let Some(app) = w.app() {
                     app.new_note_beside(w);
+                }
+            }),
+            ("find-toggle", |w| {
+                if w.search.is_visible() {
+                    w.close_search(true);
+                } else {
+                    w.open_search(false);
                 }
             }),
             ("find", |w| w.open_search(false)),
@@ -1125,6 +1143,9 @@ impl NoteWindow {
             self.editor.replace_matches(&matches, &replacement);
         } else if let Some(&range) = matches.get(self.search_index.get()) {
             self.editor.replace_matches(&[range], &replacement);
+            let after = range.0 + replacement.chars().count() as i32;
+            let next = self.search_matches().iter().position(|&(start, _)| start >= after).unwrap_or(0);
+            self.search_index.set(next);
         }
         self.editor.refresh();
         self.refresh_search(true);
@@ -1166,8 +1187,10 @@ impl NoteWindow {
             };
             self.toast.add_toast(adw::Toast::new(message));
         } else {
-            clipboard.set_text(&rendered.text);
-            self.toast.add_toast(adw::Toast::new("Copied all text"));
+            let provider = gdk::ContentProvider::for_value(&rendered.text.to_value());
+            let message =
+                if clipboard.set_content(Some(&provider)).is_ok() { "Copied all text" } else { "Could not copy note" };
+            self.toast.add_toast(adw::Toast::new(message));
         }
     }
 
@@ -1189,8 +1212,14 @@ impl NoteWindow {
             if let Some(client) = hypr.find(&self.initial_title(), None) {
                 hypr.place(client["address"].as_str().unwrap_or_default(), None, width, height);
             }
-        } else if let Some(surface) = self.window.surface() {
-            crate::x11::resize_to_fit(&surface, width, height);
+        } else {
+            let cb = self.bind(move |w| {
+                if let Some(surface) = w.window.surface() {
+                    crate::x11::resize_to_fit(&surface, width, height, (w.window.width(), w.window.height()));
+                }
+                w.schedule_save();
+            });
+            glib::timeout_add_local_once(Duration::from_millis(250), cb);
         }
         self.schedule_save();
     }
@@ -1212,6 +1241,11 @@ impl NoteWindow {
         self.save_now();
     }
 
+    fn entry_focused(&self, entry: &gtk::Entry) -> bool {
+        gtk::prelude::GtkWindowExt::focus(&self.window)
+            .is_some_and(|focus| focus == *entry.upcast_ref::<gtk::Widget>() || focus.is_ancestor(entry))
+    }
+
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> bool {
         use gdk::Key;
         if self.window.visible_dialog().is_some() {
@@ -1220,16 +1254,25 @@ impl NoteWindow {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         match key {
-            Key::f | Key::F if ctrl => { self.open_search(false); return true; }
-            Key::h | Key::H if ctrl => { self.open_search(true); return true; }
-            Key::Escape if self.search.is_visible() => { self.close_search(true); return true; }
-            Key::Return | Key::KP_Enter if self.search.is_visible() && (self.query.has_focus() || self.query.is_focus()) => {
+            Key::f | Key::F if ctrl => {
+                self.open_search(false);
+                return true;
+            }
+            Key::h | Key::H if ctrl => {
+                self.open_search(true);
+                return true;
+            }
+            Key::Escape if self.search.is_visible() => {
+                self.close_search(true);
+                return true;
+            }
+            Key::Return | Key::KP_Enter if self.search.is_visible() && self.entry_focused(&self.query) => {
                 self.move_search(!shift);
                 return true;
             }
             _ => {}
         }
-        if self.search.is_visible() && (self.query.has_focus() || self.query.is_focus() || self.replacement.has_focus() || self.replacement.is_focus()) {
+        if self.search.is_visible() && (self.entry_focused(&self.query) || self.entry_focused(&self.replacement)) {
             return false;
         }
         match key {
@@ -1422,7 +1465,7 @@ pub fn initial_title(id: &str) -> String {
 fn menu(can_pin: bool, pin_btn: &gtk::ToggleButton) -> gio::Menu {
     let menu = gio::Menu::new();
     let section = gio::Menu::new();
-    section.append(Some("New Note"), Some("app.new-note"));
+    section.append(Some("New Note"), Some("win.new-note-beside"));
     section.append(Some("All Notes"), Some("app.manager"));
     section.append(Some("Preferences…"), Some("app.preferences"));
     section.append(Some("Hide All Notes"), Some("app.hide-all"));

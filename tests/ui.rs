@@ -391,6 +391,40 @@ fn preferences_are_shared_and_persist(c: &Ctx) {
     assert!(c.app.load_note_from_disk(&first.id()).unwrap().pinned);
 }
 
+fn search_replace_and_reset_size(c: &Ctx) {
+    let store = NoteStore::new(c.app.store_dir()).unwrap();
+    let win = c.new_window();
+    wait_for_focus(&win);
+    win.editor.set_text("**中文** 中文 TEST test a.b");
+    assert_eq!(win.editor.search_matches("中文", true).len(), 2);
+    assert_eq!(win.editor.search_matches("test", false).len(), 2);
+    assert_eq!(win.editor.search_matches("test", true).len(), 1);
+    assert_eq!(win.editor.search_matches("a.b", true).len(), 1);
+    assert!(win.editor.search_matches("", false).is_empty());
+    let matches = win.editor.search_matches("中文", true);
+    win.editor.replace_matches(&matches, "文字");
+    assert_eq!(win.editor.text(), "**文字** 文字 TEST test a.b");
+    win.editor.buffer.undo();
+    assert_eq!(win.editor.text(), "**中文** 中文 TEST test a.b");
+    gtk::prelude::WidgetExt::activate_action(&win.window, "win.find", None).unwrap();
+    pump(50);
+    let query = find_widget(win.window.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Find"))
+        .unwrap();
+    query.set_text("中文");
+    pump(50);
+    let count = find_widget(win.window.upcast_ref(), &|label: &gtk::Label| label.label() == "1/2").unwrap();
+    assert!(count.is_visible());
+    gtk::prelude::WidgetExt::activate_action(&win.window, "win.find-next", None).unwrap();
+    assert_eq!(count.label(), "2/2");
+    gtk::prelude::WidgetExt::activate_action(&win.window, "win.find-close", None).unwrap();
+    store.set_new_note_size(420, 260).unwrap();
+    gtk::prelude::WidgetExt::activate_action(&win.window, "win.reset-size", None).unwrap();
+    wait_for("reset size", || win.window.content().is_some_and(|w| (w.width(), w.height()) == (420, 260)));
+    win.save_now();
+    assert_eq!(store.load(&win.id()).unwrap().width, 420);
+    assert_eq!(win.editor.text(), "**中文** 中文 TEST test a.b");
+}
+
 fn toolbar_zoom_changes_only_one_note(c: &Ctx) {
     let first = c.new_window();
     let second = c.new_window();
@@ -1284,6 +1318,7 @@ fn main() {
         ("x11_pin_action_updates_only_one_note", x11_pin_action_updates_only_one_note),
         ("default_size_applies_to_new_notes", default_size_applies_to_new_notes),
         ("preferences_are_shared_and_persist", preferences_are_shared_and_persist),
+        ("search_replace_and_reset_size", search_replace_and_reset_size),
         ("toolbar_zoom_changes_only_one_note", toolbar_zoom_changes_only_one_note),
         ("shapes_are_drawn_by_dragging", shapes_are_drawn_by_dragging),
         ("undo_follows_the_tool", undo_follows_the_tool),

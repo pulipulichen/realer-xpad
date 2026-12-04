@@ -232,7 +232,14 @@ impl Hyprland {
             monitor_height.saturating_sub(top).saturating_sub(bottom).max(1),
         );
         let anchor = source.map_or_else(|| position.coordinates(area, width, height, 16), |r| (r.0, r.1));
-        Some(crate::store::smart_position(area, (width, height), anchor, obstacles, 8))
+        Some(crate::store::smart_position(
+            area,
+            (width, height),
+            anchor,
+            obstacles,
+            8,
+            source.is_none() && position == NotePosition::BottomRight,
+        ))
     }
 }
 
