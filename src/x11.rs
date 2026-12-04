@@ -119,6 +119,9 @@ unsafe fn property(display: *mut c_void, window: c_ulong, name: *const std::ffi:
 }
 
 type Rect = (i32, i32, i32, i32);
+type Position = (i32, i32);
+type PositionScore = (i64, i64, usize, i64);
+type ScoredPosition = (PositionScore, Position);
 
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let left = a.0.max(b.0);
@@ -279,7 +282,7 @@ fn adjacent_position(area: Rect, size: (i32, i32), source: Rect, obstacles: &[Re
             })
             .sum()
     };
-    let mut best: Option<((i64, i64, usize, i64), (i32, i32))> = None;
+    let mut best: Option<ScoredPosition> = None;
     for (priority, (x, y)) in candidates.into_iter().enumerate() {
         let candidate = (clamp_x(x), clamp_y(y));
         let covered = overlap(candidate, 0);
