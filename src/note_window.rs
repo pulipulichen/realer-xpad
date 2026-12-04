@@ -1769,7 +1769,7 @@ impl SearchDialog {
         // KWin centers transient dialogs over their parent. On X11, map first
         // without a transient relationship so the work-area placement request
         // can put this tool beside the note; restore transiency after placement.
-        if crate::x11::supports(&self.window.display()) {
+        if crate::x11::supports(&gtk::prelude::WidgetExt::display(&self.window)) {
             self.window.set_transient_for(None::<&gtk::Window>);
         } else {
             self.window.set_transient_for(Some(&note.window));
