@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04
+
+- Position new X11 notes using their mapped window bounds and monitor panel reservations in X11 root pixels. Verify the resulting position and request a smaller initial window when it exceeds the work area ([#17](https://github.com/pulipulichen/realer-xpad/issues/17)).
+- Select the editor before presenting a new note and make one timestamped X11 activation request after placement if the newest note still needs focus ([#16](https://github.com/pulipulichen/realer-xpad/issues/16)).
+- Check scaled coordinates, monitor-specific panel struts, visible frame bounds, and editor focus in regression tests.
+
 ## 2026-12-03
 
 - Add shared Preferences for new-note size and pinning, with the same entry point from the tray, Notes Manager, and note menus (#10, #13, #14).

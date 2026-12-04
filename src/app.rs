@@ -30,6 +30,7 @@ pub struct AppInner {
     windows: RefCell<HashMap<String, NoteWindow>>,
     manager: RefCell<Option<Manager>>,
     preferences: glib::WeakRef<adw::PreferencesWindow>,
+    newest_note_window: glib::WeakRef<adw::ApplicationWindow>,
     /// Keeps the app running with every window closed, like xpad, until Quit.
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
     tray: RefCell<Option<tray::Tray>>,
@@ -62,6 +63,7 @@ impl App {
             windows: RefCell::default(),
             manager: RefCell::default(),
             preferences: glib::WeakRef::new(),
+            newest_note_window: glib::WeakRef::new(),
             hold: RefCell::default(),
             tray: RefCell::default(),
             xpad_dir: RefCell::new(xpad::default_dir()),
@@ -339,7 +341,17 @@ impl App {
         let win = NoteWindow::new(self, note);
         let weak = Rc::downgrade(&self.0);
         let id_owned = id.to_string();
-        let initial_position = Cell::new(new_note_position);
+        let startup = new_note_position.map(|position| {
+            let activation =
+                if self.hypr().is_none() && crate::x11::supports(&gtk::prelude::WidgetExt::display(&win.window)) {
+                    gtk::prelude::WidgetExt::realize(&win.window);
+                    win.window.surface().as_ref().map(crate::x11::Activation::capture)
+                } else {
+                    None
+                };
+            (position, activation)
+        });
+        let initial_position = Cell::new(startup);
         win.window.connect_map(move |_| {
             if let Some(inner) = weak.upgrade() {
                 App(inner).on_note_mapped(&id_owned, initial_position.take());
@@ -370,6 +382,7 @@ impl App {
         self.0.notes.borrow_mut().insert(id.clone(), note.clone());
         self.save_note(&note);
         if let Some(win) = self.window_for_with_position(&id, Some(position)) {
+            self.0.newest_note_window.set(Some(&win.window));
             if let Some(token) = token
                 && !crate::x11::supports(&gtk::prelude::WidgetExt::display(&win.window))
             {
@@ -378,8 +391,9 @@ impl App {
             if self.hypr().is_none() {
                 win.request_normal_startup_size(width, height);
             }
-            win.show_note();
             win.editor.show_edit(None);
+            gtk::prelude::GtkWindowExt::set_focus(&win.window, Some(&win.editor.edit_view));
+            win.show_note();
         }
         self.changed();
     }
@@ -752,20 +766,35 @@ impl App {
 
     // -- Hyprland -------------------------------------------------------
 
-    fn on_note_mapped(&self, id: &str, new_note_position: Option<NotePosition>) {
+    fn on_note_mapped(&self, id: &str, startup: Option<(NotePosition, Option<crate::x11::Activation>)>) {
         let Some(win) = self.0.windows.borrow().get(id).cloned() else { return };
         let Some(hypr) = self.hypr() else {
-            if let Some(position) = new_note_position
+            if let Some((position, Some(activation))) = startup
                 && let Some(surface) = win.window.surface()
-                && crate::x11::supports(&surface.display())
             {
-                let (width, height) = {
-                    let note = win.note.borrow();
-                    (note.width, note.height)
-                };
-                glib::timeout_add_local(Duration::from_millis(350), move || {
-                    if !surface.is_destroyed() && !crate::x11::place_new_note(&surface, position, width, height) {
-                        eprintln!("realer-xpad: could not position the new note on X11");
+                let window = win.window.downgrade();
+                let app = Rc::downgrade(&self.0);
+                let mut placement = crate::x11::Placement::default();
+                let mut attempts = 0;
+                glib::timeout_add_local(Duration::from_millis(25), move || {
+                    let Some(window) = window.upgrade() else { return glib::ControlFlow::Break };
+                    if !window.is_mapped() || surface.is_destroyed() {
+                        return glib::ControlFlow::Break;
+                    }
+                    attempts += 1;
+                    // KWin's initial size hints are temporarily fixed by
+                    // request_normal_startup_size. Wait until resizing is enabled.
+                    let placed = window.is_resizable() && placement.advance(&surface, position);
+                    if !placed && attempts < 2 * PLACE_RETRIES {
+                        return glib::ControlFlow::Continue;
+                    }
+                    if !placed {
+                        eprintln!("realer-xpad: could not verify the new note position on X11");
+                    }
+                    if !window.is_active()
+                        && app.upgrade().is_some_and(|app| app.newest_note_window.upgrade().as_ref() == Some(&window))
+                    {
+                        activation.finish(&surface);
                     }
                     glib::ControlFlow::Break
                 });
@@ -775,6 +804,7 @@ impl App {
             }
             return;
         };
+        let new_note_position = startup.map(|(position, _)| position);
         let title = win.initial_title();
         let app = self.clone();
         let mut attempts = 0;

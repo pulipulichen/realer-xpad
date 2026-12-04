@@ -106,7 +106,7 @@ Then launch **Realer Xpad** from your app launcher, or run `realer-xpad`. The ap
 
 Choose **Preferences…** from the tray, the Notes Manager, or a note to set the starting size (300 × 300 by default), default position (bottom-right by default on X11 and Hyprland), and whether new notes are pinned (enabled by default). Native Wayland sessions do not let applications set window coordinates, so the position preference is saved but cannot be applied there. Use the zoom buttons next to a note’s colour picker to change only that note’s text size.
 
-**Pin to Top** is available in the note menu on X11 and Hyprland. On a Plasma Wayland session, use the window manager’s **Keep Above Others** command for native Wayland windows. If you want the in-app toggle under Plasma Wayland, quit Realer Xpad and relaunch with `GDK_BACKEND=x11` to use XWayland.
+**Pin to Top** is available in the note menu on X11 and Hyprland. On a Plasma Wayland session, use the window manager’s **Keep Above Others** command for native Wayland windows. To use the default position and in-app pinning under Plasma Wayland, quit Realer Xpad and relaunch with `GDK_BACKEND=x11` to use XWayland.
 
 The AppImage includes the GTK 4 frontend for Fcitx5. It uses the host’s running Fcitx5 daemon and its configured input methods. If your session already uses Fcitx5 but GTK chooses another input method, launch the AppImage with `GTK_IM_MODULE=fcitx`.
 

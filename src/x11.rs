@@ -1,6 +1,6 @@
 //! X11 helpers for keep-above and initial note placement.
 
-use std::ffi::{c_int, c_long, c_uchar, c_ulong, c_void};
+use std::ffi::{c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 
 use gtk::{gdk, glib::translate::ToGlibPtr};
 
@@ -29,6 +29,10 @@ union XEvent {
 unsafe extern "C" {
     fn gdk_x11_display_get_xdisplay(display: *mut gdk::ffi::GdkDisplay) -> *mut c_void;
     fn gdk_x11_display_get_xrootwindow(display: *mut gdk::ffi::GdkDisplay) -> c_ulong;
+    fn gdk_x11_display_error_trap_push(display: *mut gdk::ffi::GdkDisplay);
+    fn gdk_x11_display_error_trap_pop_ignored(display: *mut gdk::ffi::GdkDisplay);
+    fn gdk_x11_get_server_time(surface: *mut gdk::ffi::GdkSurface) -> u32;
+    fn gdk_x11_surface_set_user_time(surface: *mut gdk::ffi::GdkSurface, time: u32);
     fn gdk_x11_surface_get_xid(surface: *mut gdk::ffi::GdkSurface) -> c_ulong;
 }
 
@@ -36,6 +40,27 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn XInternAtom(display: *mut c_void, name: *const std::ffi::c_char, only_if_exists: c_int) -> c_ulong;
     fn XSendEvent(display: *mut c_void, window: c_ulong, propagate: c_int, mask: c_long, event: *mut XEvent) -> c_int;
+    fn XGetGeometry(
+        display: *mut c_void,
+        drawable: c_ulong,
+        root: *mut c_ulong,
+        x: *mut c_int,
+        y: *mut c_int,
+        width: *mut c_uint,
+        height: *mut c_uint,
+        border: *mut c_uint,
+        depth: *mut c_uint,
+    ) -> c_int;
+    fn XTranslateCoordinates(
+        display: *mut c_void,
+        source: c_ulong,
+        dest: c_ulong,
+        source_x: c_int,
+        source_y: c_int,
+        dest_x: *mut c_int,
+        dest_y: *mut c_int,
+        child: *mut c_ulong,
+    ) -> c_int;
     fn XFlush(display: *mut c_void) -> c_int;
     fn XGetWindowProperty(
         display: *mut c_void,
@@ -59,11 +84,7 @@ pub fn supports(display: &gdk::Display) -> bool {
     display.type_().name() == "GdkX11Display"
 }
 
-unsafe fn cardinal_property(
-    display: *mut c_void,
-    window: c_ulong,
-    name: *const std::ffi::c_char,
-) -> Option<Vec<c_ulong>> {
+unsafe fn property(display: *mut c_void, window: c_ulong, name: *const std::ffi::c_char) -> Option<Vec<c_ulong>> {
     let atom = unsafe { XInternAtom(display, name, 0) };
     let mut actual_type = 0;
     let mut actual_format = 0;
@@ -97,7 +118,9 @@ unsafe fn cardinal_property(
     Some(values)
 }
 
-fn intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+type Rect = (i32, i32, i32, i32);
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let left = a.0.max(b.0);
     let top = a.1.max(b.1);
     let right = a.0.saturating_add(a.2).min(b.0.saturating_add(b.2));
@@ -105,66 +128,275 @@ fn intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i32, i
     (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
 }
 
-unsafe fn ewmh_work_area(display: *mut c_void, root: c_ulong) -> Option<(i32, i32, i32, i32)> {
-    let desktop = unsafe { cardinal_property(display, root, c"_NET_CURRENT_DESKTOP".as_ptr()) }
-        .and_then(|values| values.first().copied())
-        .unwrap_or(0) as usize;
-    let values = unsafe { cardinal_property(display, root, c"_NET_WORKAREA".as_ptr()) }?;
-    let start = desktop.checked_mul(4)?;
-    if values.len() < start + 4 {
+unsafe fn geometry(display: *mut c_void, xid: c_ulong) -> Option<Rect> {
+    let (mut root, mut x, mut y, mut width, mut height, mut border, mut depth) = (0, 0, 0, 0, 0, 0, 0);
+    if unsafe {
+        XGetGeometry(display, xid, &mut root, &mut x, &mut y, &mut width, &mut height, &mut border, &mut depth)
+    } == 0
+    {
         return None;
     }
-    let coordinate = |index: usize| values[start + index] as u32 as i32;
-    let area = (coordinate(0), coordinate(1), coordinate(2), coordinate(3));
-    (area.2 > 0 && area.3 > 0).then_some(area)
+    let mut child = 0;
+    if xid != root && unsafe { XTranslateCoordinates(display, xid, root, 0, 0, &mut x, &mut y, &mut child) } == 0 {
+        return None;
+    }
+    Some((x, y, width as i32, height as i32))
 }
 
-/// Place a newly created note in the selected monitor's usable work area.
-/// EWMH work area accounts for panels such as KDE Plasma's taskbar.
-pub fn place_new_note(surface: &gdk::Surface, position: NotePosition, width: i32, height: i32) -> bool {
-    use gtk::prelude::*;
+fn device_rect(rect: &gdk::Rectangle, scale: i32) -> Rect {
+    (rect.x() * scale, rect.y() * scale, rect.width() * scale, rect.height() * scale)
+}
 
-    if surface.is_destroyed() {
-        return false;
-    }
-    let display = surface.display();
-    if !supports(&display) {
-        return false;
-    }
-    let Some(monitor) = display.monitor_at_surface(surface) else { return false };
-    let geometry = monitor.geometry();
-    let monitor_area = (geometry.x(), geometry.y(), geometry.width(), geometry.height());
-
-    unsafe {
-        let xdisplay = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
-        let root = gdk_x11_display_get_xrootwindow(display.to_glib_none().0);
-        let area = ewmh_work_area(xdisplay, root)
-            .and_then(|work_area| intersect(work_area, monitor_area))
-            // Older/non-EWMH window managers: keep a conservative bottom inset
-            // for the common bottom-panel layout.
-            .unwrap_or((monitor_area.0, monitor_area.1, monitor_area.2, monitor_area.3.saturating_sub(56).max(1)));
-        let (x, y) = position.coordinates(area, width, height, 16);
-        let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
-        let moveresize = XInternAtom(xdisplay, c"_NET_MOVERESIZE_WINDOW".as_ptr(), 0);
-        if moveresize == 0 {
-            return false;
+/// EWMH struts are in root pixels, and their spans include both endpoints.
+fn reserve_panels(monitor: Rect, root: Rect, struts: &[[i32; 12]]) -> Option<Rect> {
+    let (_, _, rw, rh) = root;
+    let (mx, my, mw, mh) = monitor;
+    let (mut left, mut top, mut right, mut bottom) = (mx, my, mx + mw, my + mh);
+    for &[l, r, t, b, ly0, ly1, ry0, ry1, tx0, tx1, bx0, bx1] in struts {
+        for (edge, reservation) in [
+            (0, (0, ly0, l, ly1 - ly0 + 1)),
+            (1, (rw - r, ry0, r, ry1 - ry0 + 1)),
+            (2, (tx0, 0, tx1 - tx0 + 1, t)),
+            (3, (bx0, rh - b, bx1 - bx0 + 1, b)),
+        ] {
+            if let Some((x, y, w, h)) = intersect(monitor, reservation) {
+                match edge {
+                    0 => left = left.max(x + w),
+                    1 => right = right.min(x),
+                    2 => top = top.max(y + h),
+                    _ => bottom = bottom.min(y),
+                }
+            }
         }
-        let mut event = XEvent { padding: [0; 24] };
-        event.client = std::mem::ManuallyDrop::new(ClientMessage {
-            kind: 33, // ClientMessage
-            serial: 0,
-            send_event: 0,
-            display: xdisplay,
-            window: xid,
-            message_type: moveresize,
-            format: 32,
-            // Static gravity; position fields supplied by an application request.
-            data: [c_long::from(10 | (1 << 8) | (1 << 9) | (1 << 12)), c_long::from(x), c_long::from(y), 0, 0],
-        });
-        let root_mask = (1 << 19) | (1 << 20); // SubstructureNotifyMask | SubstructureRedirectMask
-        let sent = XSendEvent(xdisplay, root, 0, root_mask, &mut event);
-        XFlush(xdisplay);
-        sent != 0
+    }
+    (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
+}
+
+unsafe fn work_area(display: *mut c_void, root: c_ulong, monitor: Rect) -> Rect {
+    let desktop = unsafe { property(display, root, c"_NET_CURRENT_DESKTOP".as_ptr()) }
+        .and_then(|values| values.first().copied())
+        .unwrap_or(0);
+    if let Some(root_rect) = unsafe { geometry(display, root) } {
+        let (_, _, rw, rh) = root_rect;
+        let struts: Vec<_> = unsafe { property(display, root, c"_NET_CLIENT_LIST".as_ptr()) }
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|xid| unsafe {
+                if property(display, xid, c"_NET_WM_DESKTOP".as_ptr())
+                    .and_then(|v| v.first().copied())
+                    .is_some_and(|value| value != desktop && value as u32 != u32::MAX)
+                {
+                    return None;
+                }
+                if let Some(values) = property(display, xid, c"_NET_WM_STRUT_PARTIAL".as_ptr())
+                    && values.len() >= 12
+                {
+                    let limits = [rw, rw, rh, rh, rh - 1, rh - 1, rh - 1, rh - 1, rw - 1, rw - 1, rw - 1, rw - 1];
+                    return Some(std::array::from_fn(|i| values[i].min(limits[i] as c_ulong) as i32));
+                }
+                let values = property(display, xid, c"_NET_WM_STRUT".as_ptr())?;
+                let [l, r, t, b] = values.get(..4)? else { return None };
+                let bounded = |v: c_ulong, limit: i32| v.min(limit as c_ulong) as i32;
+                Some([
+                    bounded(*l, rw),
+                    bounded(*r, rw),
+                    bounded(*t, rh),
+                    bounded(*b, rh),
+                    0,
+                    rh - 1,
+                    0,
+                    rh - 1,
+                    0,
+                    rw - 1,
+                    0,
+                    rw - 1,
+                ])
+            })
+            .collect();
+        if !struts.is_empty()
+            && let Some(area) = reserve_panels(monitor, root_rect, &struts)
+        {
+            return area;
+        }
+    }
+    unsafe { property(display, root, c"_NET_WORKAREA".as_ptr()) }
+        .and_then(|values| {
+            let start = (desktop as usize).checked_mul(4)?;
+            let [x, y, w, h] = values.get(start..start.checked_add(4)?)? else { return None };
+            intersect(monitor, (*x as i32, *y as i32, *w as i32, *h as i32))
+        })
+        .unwrap_or(monitor)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowBounds {
+    client: Rect,
+    // Positive for server decorations, negative for shadows inside a GTK client.
+    frame: [i32; 4],
+}
+
+impl WindowBounds {
+    fn outer(self) -> Rect {
+        let (x, y, w, h) = self.client;
+        let [left, right, top, bottom] = self.frame;
+        (x - left, y - top, w + left + right, h + top + bottom)
+    }
+
+    fn target(self, area: Rect, position: NotePosition, margin: i32) -> Rect {
+        let (_, _, w, h) = self.outer();
+        let [left, right, top, bottom] = self.frame;
+        let w = w.min(area.2);
+        let h = h.min(area.3);
+        let (x, y) = position.coordinates(area, w, h, margin);
+        (x + left, y + top, (w - left - right).max(1), (h - top - bottom).max(1))
+    }
+}
+
+unsafe fn send(display: *mut c_void, root: c_ulong, xid: c_ulong, name: &std::ffi::CStr, data: [c_long; 5]) {
+    let mut event = XEvent { padding: [0; 24] };
+    event.client = std::mem::ManuallyDrop::new(ClientMessage {
+        kind: 33, // ClientMessage
+        serial: 0,
+        send_event: 0,
+        display,
+        window: xid,
+        message_type: unsafe { XInternAtom(display, name.as_ptr(), 0) },
+        format: 32,
+        data,
+    });
+    let root_mask = (1 << 19) | (1 << 20); // SubstructureNotifyMask | SubstructureRedirectMask
+    unsafe {
+        XSendEvent(display, root, 0, root_mask, &mut event);
+        XFlush(display);
+    }
+}
+
+pub(crate) struct Activation {
+    previous: c_ulong,
+    time: u32,
+}
+
+impl Activation {
+    pub(crate) fn capture(surface: &gdk::Surface) -> Self {
+        use gtk::prelude::*;
+        let display = surface.display();
+        unsafe {
+            let raw = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
+            let root = gdk_x11_display_get_xrootwindow(display.to_glib_none().0);
+            // SNI tray actions arrive over D-Bus without an X11 event time.
+            // Use the server time at the new-note action, including for the
+            // follow-up request, so KWin can reject it after newer user input.
+            let time = gdk_x11_get_server_time(surface.to_glib_none().0);
+            gdk_x11_surface_set_user_time(surface.to_glib_none().0, time);
+            Self { previous: active_window(raw, root), time }
+        }
+    }
+
+    pub(crate) fn finish(&self, surface: &gdk::Surface) {
+        use gtk::prelude::*;
+        let display = surface.display();
+        unsafe {
+            let raw = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
+            let root = gdk_x11_display_get_xrootwindow(display.to_glib_none().0);
+            let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
+            let active = active_window(raw, root);
+            if active == self.previous && active != xid {
+                send(raw, root, xid, c"_NET_ACTIVE_WINDOW", [1, self.time as c_long, active as c_long, 0, 0]);
+            }
+        }
+    }
+}
+
+unsafe fn active_window(display: *mut c_void, root: c_ulong) -> c_ulong {
+    unsafe { property(display, root, c"_NET_ACTIVE_WINDOW".as_ptr()) }
+        .and_then(|values| values.first().copied())
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+pub(crate) struct Placement {
+    sampled: Option<WindowBounds>,
+    requested: Option<(WindowBounds, Rect)>,
+    area: Option<Rect>,
+    corrected: bool,
+}
+
+impl Placement {
+    /// Wait for the WM to manage the window, then verify its actual bounds after the move.
+    pub(crate) fn advance(&mut self, surface: &gdk::Surface, position: NotePosition) -> bool {
+        use gtk::prelude::*;
+
+        let display = surface.display();
+        unsafe {
+            let raw = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
+            let root = gdk_x11_display_get_xrootwindow(display.to_glib_none().0);
+            let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
+            if self.requested.is_none() && property(raw, xid, c"WM_STATE".as_ptr()).is_none() {
+                return false;
+            }
+            let Some(client) = geometry(raw, xid) else { return false };
+            let extents = |name: &std::ffi::CStr| {
+                property(raw, xid, name.as_ptr())
+                    .filter(|values| values.len() >= 4)
+                    .map(|values| std::array::from_fn(|i| values[i].min(32767) as i32))
+            };
+            let frame = match extents(c"_NET_FRAME_EXTENTS") {
+                Some(frame) if frame != [0; 4] => frame,
+                _ => extents(c"_GTK_FRAME_EXTENTS")
+                    .filter(|&[l, r, t, b]| l + r < client.2 && t + b < client.3)
+                    .map_or([0; 4], |frame| frame.map(|extent| -extent)),
+            };
+            let bounds = WindowBounds { client, frame };
+            let mut scale = surface.scale_factor().max(1);
+            let area = match self.area {
+                Some(area) => area,
+                None => {
+                    let Some(monitor) = display.monitor_at_surface(surface) else { return false };
+                    scale = monitor.scale_factor().max(1);
+                    // A panel can disappear after we read the WM's client list.
+                    gdk_x11_display_error_trap_push(display.to_glib_none().0);
+                    let area = work_area(raw, root, device_rect(&monitor.geometry(), scale));
+                    gdk_x11_display_error_trap_pop_ignored(display.to_glib_none().0);
+                    self.area = Some(area);
+                    area
+                }
+            };
+            let stable = self.sampled.replace(bounds) == Some(bounds);
+            if !stable {
+                return false;
+            }
+
+            if let Some((before, target)) = self.requested {
+                let outer = bounds.outer();
+                if intersect(area, outer) == Some(outer) && (bounds != before || client == target) {
+                    return true;
+                }
+                // Only correct a move that landed at the requested origin with a
+                // different size/frame. Leave unrelated moves to the user or WM.
+                if self.corrected || (client.0, client.1) != (target.0, target.1) || bounds == before {
+                    return false;
+                }
+                self.corrected = true;
+            }
+
+            let target = bounds.target(area, position, 16 * scale);
+            if client == target {
+                return true;
+            }
+            let (x, y, width, height) = target;
+            // StaticGravity takes the client origin, so add any server-side
+            // borders to the desired outer origin before sending the request.
+            let mut flags = 10 | (1 << 8) | (1 << 9) | (1 << 12);
+            if width != client.2 {
+                flags |= 1 << 10;
+            }
+            if height != client.3 {
+                flags |= 1 << 11;
+            }
+            send(raw, root, xid, c"_NET_MOVERESIZE_WINDOW", [flags, x.into(), y.into(), width.into(), height.into()]);
+            self.requested = Some((bounds, target));
+            false
+        }
     }
 }
 
@@ -180,21 +412,39 @@ pub fn set_above(surface: &gdk::Surface, above: bool) {
         let xdisplay = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
         let root = gdk_x11_display_get_xrootwindow(display.to_glib_none().0);
         let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
-        let state = XInternAtom(xdisplay, c"_NET_WM_STATE".as_ptr(), 0);
         let above_atom = XInternAtom(xdisplay, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
-        let mut event = XEvent { padding: [0; 24] };
-        event.client = std::mem::ManuallyDrop::new(ClientMessage {
-            kind: 33, // ClientMessage
-            serial: 0,
-            send_event: 0,
-            display: xdisplay,
-            window: xid,
-            message_type: state,
-            format: 32,
-            data: [c_long::from(above), above_atom as c_long, 0, 1, 0],
-        });
-        let root_mask = (1 << 19) | (1 << 20); // SubstructureNotifyMask | SubstructureRedirectMask
-        XSendEvent(xdisplay, root, 0, root_mask, &mut event);
-        XFlush(xdisplay);
+        send(xdisplay, root, xid, c"_NET_WM_STATE", [c_long::from(above), above_atom as c_long, 0, 1, 0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_monitor_uses_root_pixels_for_origin_and_size() {
+        assert_eq!(device_rect(&gdk::Rectangle::new(960, 100, 960, 540), 2), (1920, 200, 1920, 1080));
+    }
+
+    #[test]
+    fn partial_struts_only_inset_the_monitor_they_cover() {
+        let root = (0, 0, 3840, 1080);
+        let struts = [[0, 28, 0, 44, 0, 0, 0, 1079, 0, 0, 0, 1919]];
+        assert_eq!(reserve_panels((0, 0, 1920, 1080), root, &struts), Some((0, 0, 1920, 1036)));
+        assert_eq!(reserve_panels((1920, 0, 1920, 1080), root, &struts), Some((1920, 0, 1892, 1080)));
+    }
+
+    #[test]
+    fn target_uses_measured_frame_and_fits_oversized_client() {
+        let bounds = WindowBounds { client: (0, 0, 640, 610), frame: [4, 6, 32, 8] };
+        let area = (1920, 0, 1920, 1036);
+        assert_eq!(bounds.target(area, NotePosition::BottomRight, 32), (3162, 386, 640, 610));
+
+        let area = (200, 30, 300, 200);
+        assert_eq!(bounds.target(area, NotePosition::BottomRight, 16), (204, 62, 290, 160));
+
+        let client_decorated = WindowBounds { client: (644, 224, 844, 844), frame: [-122, -122, -110, -134] };
+        assert_eq!(client_decorated.outer(), (766, 334, 600, 600));
+        assert_eq!(client_decorated.target((0, 0, 1920, 1036), NotePosition::BottomRight, 32), (1166, 294, 844, 844));
     }
 }

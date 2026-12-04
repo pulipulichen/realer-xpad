@@ -234,10 +234,12 @@ fn toolbar_follows_window_activation(c: &Ctx) {
     let first = c.new_window();
     wait_for_focus(&first);
     assert!(first.window.is_active() && first.tool_bar.is_visible());
+    assert!(first.editor.edit_view.has_focus());
 
     let second = c.new_window();
     wait_for_focus(&second);
     assert!(second.window.is_active() && second.tool_bar.is_visible());
+    assert!(second.editor.edit_view.has_focus());
     assert!(!first.window.is_active() && !first.tool_bar.is_visible());
 
     second.hide_note();
