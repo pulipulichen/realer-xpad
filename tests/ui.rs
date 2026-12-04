@@ -442,7 +442,7 @@ fn text_cleanup_actions(c: &Ctx) {
     let other = c.new_window();
     other.editor.set_text("  untouched  ");
     let win = c.new_window();
-    wait_for_focus(&win);
+    pump(100); // The action is invoked directly; compositor focus is not required.
     let original = "\n  **中文**  \n \t\n  next  \n";
     win.editor.set_text(original);
     win.editor.show_edit(None);
