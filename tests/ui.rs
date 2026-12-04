@@ -438,6 +438,34 @@ fn search_replace_and_reset_size(c: &Ctx) {
     assert_eq!(win.editor.text(), "**中文** 中文 TEST test a.b");
 }
 
+fn text_cleanup_actions(c: &Ctx) {
+    let other = c.new_window();
+    other.editor.set_text("  untouched  ");
+    let win = c.new_window();
+    wait_for_focus(&win);
+    let original = "\n  **中文**  \n \t\n  next  \n";
+    win.editor.set_text(original);
+    win.editor.show_edit(None);
+    let action = |name: &str| gtk::prelude::WidgetExt::activate_action(&win.window, name, None).unwrap();
+    action("win.cleanup-blank");
+    assert_eq!(win.editor.text(), "  **中文**  \n  next  \n");
+    win.editor.buffer.undo();
+    assert_eq!(win.editor.text(), original);
+    win.editor.buffer.redo();
+    assert_eq!(win.editor.text(), "  **中文**  \n  next  \n");
+    let buf = &win.editor.buffer;
+    buf.select_range(&buf.iter_at_offset(0), &buf.iter_at_offset(11));
+    action("win.cleanup-trim");
+    assert_eq!(win.editor.text(), "**中文**\n  next  \n");
+    win.save_now();
+    assert_eq!(c.app.load_note_from_disk(&win.id()).unwrap().text, win.editor.text());
+    assert_eq!(other.editor.text(), "  untouched  ");
+    win.editor.set_text("# comment\nx = 1 # end");
+    buf.place_cursor(&buf.start_iter());
+    action("win.cleanup-hash");
+    assert_eq!(win.editor.text(), "\nx = 1 ");
+}
+
 fn search_dialog_shared_target_and_replace(c: &Ctx) {
     let first = c.new_window();
     wait_for_focus(&first);
@@ -1388,6 +1416,7 @@ fn main() {
         ("preferences_are_shared_and_persist", preferences_are_shared_and_persist),
         ("search_replace_and_reset_size", search_replace_and_reset_size),
         ("search_dialog_shared_target_and_replace", search_dialog_shared_target_and_replace),
+        ("text_cleanup_actions", text_cleanup_actions),
         ("toolbar_zoom_changes_only_one_note", toolbar_zoom_changes_only_one_note),
         ("shapes_are_drawn_by_dragging", shapes_are_drawn_by_dragging),
         ("undo_follows_the_tool", undo_follows_the_tool),

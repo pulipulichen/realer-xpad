@@ -408,6 +408,31 @@ impl MarkdownEditor {
         }
     }
 
+    pub(crate) fn cleanup(&self, operation: crate::cleanup::Cleanup) -> bool {
+        let buf = &self.buffer;
+        if self.reading() {
+            if !self.read_view.buffer().has_selection() {
+                // A previous source selection must not constrain a whole-note operation.
+                buf.place_cursor(&buf.iter_at_mark(&buf.get_insert()));
+            }
+            self.edit_from_read();
+        }
+        let text = self.text();
+        let selection = buf.selection_bounds().map(|(a, b)| (a.offset() as usize, b.offset() as usize));
+        let ranges = crate::cleanup::ranges(&text, operation, selection.unwrap_or((0, text.chars().count())));
+        self.show_edit(None);
+        if ranges.is_empty() {
+            return false;
+        }
+        buf.begin_user_action();
+        for (a, b) in ranges.into_iter().rev() {
+            buf.delete(&mut buf.iter_at_offset(a as i32), &mut buf.iter_at_offset(b as i32));
+        }
+        buf.end_user_action();
+        self.refresh();
+        true
+    }
+
     pub fn replace_matches(&self, matches: &[(i32, i32)], replacement: &str) {
         self.buffer.begin_user_action();
         for &(a, b) in matches.iter().rev() {

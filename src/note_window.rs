@@ -585,6 +585,11 @@ impl NoteWindow {
             ("copy-all", NoteWindow::copy_all),
             ("reset-size", NoteWindow::reset_size),
             ("text-reset", NoteWindow::reset_text_size),
+            ("cleanup-blank", |w| w.cleanup(crate::cleanup::Cleanup::BlankLines)),
+            ("cleanup-trim", |w| w.cleanup(crate::cleanup::Cleanup::Trim)),
+            ("cleanup-hash", |w| w.cleanup(crate::cleanup::Cleanup::Hash)),
+            ("cleanup-slash", |w| w.cleanup(crate::cleanup::Cleanup::Slash)),
+            ("cleanup-html", |w| w.cleanup(crate::cleanup::Cleanup::Html)),
             ("copy-image", NoteWindow::copy_picture),
             ("reset-image", |w| w.canvas.reset_selected()),
             ("delete-image", |w| w.canvas.delete_selected()),
@@ -1058,6 +1063,16 @@ impl NoteWindow {
 
     pub(crate) fn close_search(&self, focus: bool) {
         self.with_search(|d| d.close(focus));
+    }
+
+    fn cleanup(&self, operation: crate::cleanup::Cleanup) {
+        let changed = self.editor.cleanup(operation);
+        if self.tool() != "text" {
+            self.set_tool("text", false);
+        }
+        self.editor.show_edit(None);
+        let message = if changed { "Text cleaned up" } else { "No matching text to remove" };
+        self.toast.add_toast(adw::Toast::new(message));
     }
 
     fn copy_all(&self) {
@@ -1686,6 +1701,15 @@ fn menu(can_pin: bool, pin_btn: &gtk::ToggleButton) -> gio::Menu {
     section.append(Some("Decrease text size"), Some("win.text-smaller"));
     section.append(Some("Increase text size"), Some("win.text-larger"));
     section.append(Some("Reset text size"), Some("win.text-reset"));
+    let cleanup = gio::Menu::new();
+    cleanup.append(Some("Remove Blank Lines"), Some("win.cleanup-blank"));
+    let comments = gio::Menu::new();
+    comments.append(Some("# (Shell / Python / YAML)"), Some("win.cleanup-hash"));
+    comments.append(Some("// and /* */ (C / JavaScript)"), Some("win.cleanup-slash"));
+    comments.append(Some("<!-- --> (HTML / XML)"), Some("win.cleanup-html"));
+    cleanup.append_submenu(Some("Remove Comments…"), &comments);
+    cleanup.append(Some("Trim Each Line (removes indentation)"), Some("win.cleanup-trim"));
+    section.append_submenu(Some("Text Cleanup"), &cleanup);
     section.append(Some("Delete Note"), Some("win.delete"));
     menu.append_section(None, &section);
     menu

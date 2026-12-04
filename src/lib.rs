@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod canvas;
+mod cleanup;
 pub mod cli;
 pub mod drawing;
 pub mod editor;
