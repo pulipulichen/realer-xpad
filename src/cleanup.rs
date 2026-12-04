@@ -63,7 +63,14 @@ fn line_end(chars: &[char], i: usize) -> usize {
 /// unclosed quotes/blocks, backslash line continuations and URL tokens.
 fn comments(chars: &[char], operation: Cleanup) -> Vec<(usize, usize)> {
     let source: String = chars.iter().collect();
-    if (operation == Cleanup::Hash && (source.contains("<<") || source.contains("${")))
+    let yaml_block = source.lines().any(|line| {
+        line.split_whitespace().any(|word| {
+            matches!(word.chars().next(), Some('|' | '>'))
+                && word.chars().skip(1).all(|c| matches!(c, '+' | '-' | '1'..='9'))
+        })
+    });
+    if (operation == Cleanup::Hash
+        && (source.contains("<<") || source.contains("${") || source.contains("$(") || yaml_block))
         || (operation == Cleanup::Slash && (source.contains("R\"") || source.contains("r#")))
         || (operation == Cleanup::Html
             && (source.to_ascii_lowercase().contains("<script") || source.to_ascii_lowercase().contains("<style")))
@@ -78,6 +85,11 @@ fn comments(chars: &[char], operation: Cleanup) -> Vec<(usize, usize)> {
     let mut in_tag = false;
     while i < chars.len() {
         let c = chars[i];
+        if operation == Cleanup::Html && !in_tag && starts(chars, i, &['<', '!', '[', 'C', 'D', 'A', 'T', 'A', '[']) {
+            let Some(end) = chars[i + 9..].windows(3).position(|w| w == [']', ']', '>']) else { break };
+            i += 9 + end + 3;
+            continue;
+        }
         if c == '\n' {
             ambiguous_slash = false;
         }
@@ -117,7 +129,7 @@ fn comments(chars: &[char], operation: Cleanup) -> Vec<(usize, usize)> {
         let hash = operation == Cleanup::Hash
             && c == '#'
             && (i == 0 || chars[i - 1].is_whitespace())
-            && !(i == 0 && chars.get(1) == Some(&'!'));
+            && chars.get(i + 1) != Some(&'!');
         let slash = operation == Cleanup::Slash && !ambiguous_slash && starts(chars, i, &['/', '/']);
         if hash || slash {
             let end = line_end(chars, i);
@@ -186,10 +198,18 @@ mod tests {
             cleaned("https://example.com/a//b\nx = \"// keep\"; // remove\n/* multi\nline */\ny", Cleanup::Slash),
             "https://example.com/a//b\nx = \"// keep\"; \n\ny"
         );
-        assert_eq!(cleaned("<a title=\"<!--keep-->\">x</a><!-- a\nb -->", Cleanup::Html), "<a title=\"<!--keep-->\">x</a>");
+        assert_eq!(
+            cleaned("<a title=\"<!--keep-->\">x</a><!-- a\nb -->", Cleanup::Html),
+            "<a title=\"<!--keep-->\">x</a>"
+        );
         assert_eq!(cleaned("a/* separator */b", Cleanup::Slash), "a/* separator */b");
         assert_eq!(cleaned("const x = /[//]/; // uncertain", Cleanup::Slash), "const x = /[//]/; // uncertain");
         assert_eq!(cleaned("cat <<EOF\n# literal\nEOF", Cleanup::Hash), "cat <<EOF\n# literal\nEOF");
+        assert_eq!(cleaned("key: |\n  # literal", Cleanup::Hash), "key: |\n  # literal");
+        assert_eq!(
+            cleaned("<![CDATA[ > <!--literal--> ]]><!--remove-->", Cleanup::Html),
+            "<![CDATA[ > <!--literal--> ]]>"
+        );
         assert!(ranges("/* comment */", Cleanup::Slash, (2, 8)).is_empty());
     }
 }
