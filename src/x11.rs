@@ -252,6 +252,48 @@ impl WindowBounds {
     }
 }
 
+/// Place a small tool window beside its source note, preferring the right,
+/// then left, bottom and top. Candidates are clamped to the usable work area
+/// and scored against every visible note so the tool does not cover its source.
+fn adjacent_position(area: Rect, size: (i32, i32), source: Rect, obstacles: &[Rect], gap: i32) -> (i32, i32) {
+    let (ax, ay, aw, ah) = area;
+    let (w, h) = (size.0.min(aw), size.1.min(ah));
+    let max_x = ax.saturating_add(aw).saturating_sub(w).max(ax);
+    let max_y = ay.saturating_add(ah).saturating_sub(h).max(ay);
+    let clamp_x = |x: i32| x.clamp(ax, max_x);
+    let clamp_y = |y: i32| y.clamp(ay, max_y);
+    let (sx, sy, sw, sh) = source;
+    let candidates = [
+        (sx.saturating_add(sw).saturating_add(gap), sy),
+        (sx.saturating_sub(w).saturating_sub(gap), sy),
+        (sx, sy.saturating_add(sh).saturating_add(gap)),
+        (sx, sy.saturating_sub(h).saturating_sub(gap)),
+    ];
+    let overlap = |(x, y): (i32, i32), padding: i32| -> i64 {
+        obstacles
+            .iter()
+            .map(|&(ox, oy, ow, oh)| {
+                let dx = ((x + w).min(ox + ow + padding) - x.max(ox - padding)).max(0);
+                let dy = ((y + h).min(oy + oh + padding) - y.max(oy - padding)).max(0);
+                i64::from(dx) * i64::from(dy)
+            })
+            .sum()
+    };
+    let mut best: Option<((i64, i64, usize, i64), (i32, i32))> = None;
+    for (priority, (x, y)) in candidates.into_iter().enumerate() {
+        let candidate = (clamp_x(x), clamp_y(y));
+        let covered = overlap(candidate, 0);
+        let padded = if covered == 0 { overlap(candidate, gap) } else { 0 };
+        let dx = i64::from(candidate.0 + w / 2 - (sx + sw / 2));
+        let dy = i64::from(candidate.1 + h / 2 - (sy + sh / 2));
+        let score = (covered, padded, priority, dx * dx + dy * dy);
+        if best.as_ref().is_none_or(|(current, _)| score < *current) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map_or((clamp_x(sx), clamp_y(sy)), |(_, position)| position)
+}
+
 unsafe fn send(display: *mut c_void, root: c_ulong, xid: c_ulong, name: &std::ffi::CStr, data: [c_long; 5]) {
     let mut event = XEvent { padding: [0; 24] };
     event.client = std::mem::ManuallyDrop::new(ClientMessage {
@@ -389,14 +431,16 @@ impl Placement {
             if !others.is_empty() {
                 let desktop =
                     property(raw, root, c"_NET_CURRENT_DESKTOP".as_ptr()).and_then(|values| values.first().copied());
-                let read_outer = |other: &gdk::Surface| {
+                let read_outer = |other: &gdk::Surface, check_desktop: bool| {
                     let other_xid = gdk_x11_surface_get_xid(other.to_glib_none().0);
-                    let other_desktop = property(raw, other_xid, c"_NET_WM_DESKTOP".as_ptr())
-                        .and_then(|values| values.first().copied());
-                    if other_desktop
-                        .is_some_and(|d| desktop.is_some_and(|current| d != current) && d as u32 != u32::MAX)
-                    {
-                        return None;
+                    if check_desktop {
+                        let other_desktop = property(raw, other_xid, c"_NET_WM_DESKTOP".as_ptr())
+                            .and_then(|values| values.first().copied());
+                        if other_desktop
+                            .is_some_and(|d| desktop.is_some_and(|current| d != current) && d as u32 != u32::MAX)
+                        {
+                            return None;
+                        }
                     }
                     let client = geometry(raw, other_xid)?;
                     let extents = |name: &std::ffi::CStr| {
@@ -411,20 +455,31 @@ impl Placement {
                     Some(WindowBounds { client, frame }.outer())
                 };
                 gdk_x11_display_error_trap_push(display.to_glib_none().0);
-                let obstacles: Vec<_> = others.iter().filter_map(read_outer).collect();
-                let origin = source.and_then(read_outer);
+                let mut obstacles: Vec<_> = others.iter().filter_map(|other| read_outer(other, true)).collect();
+                // The source note must always be an obstacle, even if a WM
+                // reports it on another desktop or as sticky on all desktops.
+                let origin = source.and_then(|other| read_outer(other, false));
+                if let Some(origin) = origin
+                    && !obstacles.contains(&origin)
+                {
+                    obstacles.push(origin);
+                }
                 gdk_x11_display_error_trap_pop_ignored(display.to_glib_none().0);
                 let [left, right, top, bottom] = bounds.frame;
-                let anchor = origin.map_or((target.0 - left, target.1 - top), |r| (r.0, r.1));
                 let size = (target.2 + left + right, target.3 + top + bottom);
-                let (x, y) = crate::store::smart_position(
-                    area,
-                    size,
-                    anchor,
-                    &obstacles,
-                    8 * scale,
-                    origin.is_none() && position == NotePosition::BottomRight,
-                );
+                let (x, y) = if let Some(origin) = origin {
+                    adjacent_position(area, size, origin, &obstacles, 16 * scale)
+                } else {
+                    let anchor = (target.0 - left, target.1 - top);
+                    crate::store::smart_position(
+                        area,
+                        size,
+                        anchor,
+                        &obstacles,
+                        8 * scale,
+                        position == NotePosition::BottomRight,
+                    )
+                };
                 target.0 = x + left;
                 target.1 = y + top;
             }
@@ -510,6 +565,24 @@ mod tests {
     #[test]
     fn scaled_monitor_uses_root_pixels_for_origin_and_size() {
         assert_eq!(device_rect(&gdk::Rectangle::new(960, 100, 960, 540), 2), (1920, 200, 1920, 1080));
+    }
+
+    #[test]
+    fn adjacent_search_window_prefers_right_of_note_without_overlap() {
+        let note = (700, 400, 422, 322);
+        assert_eq!(adjacent_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1138, 400));
+    }
+
+    #[test]
+    fn adjacent_search_window_uses_left_when_right_edge_has_no_room() {
+        let note = (1500, 400, 422, 322);
+        assert_eq!(adjacent_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1064, 400));
+    }
+
+    #[test]
+    fn adjacent_search_window_clamps_to_work_area_near_bottom_edge() {
+        let note = (700, 850, 422, 322);
+        assert_eq!(adjacent_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1138, 788));
     }
 
     #[test]
