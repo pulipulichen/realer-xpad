@@ -153,7 +153,9 @@ pub fn smart_position(
 
     // Do not move a note away from its configured position when it is already clear.
     // This also preserves the original behavior when automatic overlap avoidance is off.
-    if obstacles.is_empty() || (overlap(preferred.0, preferred.1, 0) == 0 && overlap(preferred.0, preferred.1, gap) == 0) {
+    if obstacles.is_empty()
+        || (overlap(preferred.0, preferred.1, 0) == 0 && overlap(preferred.0, preferred.1, gap) == 0)
+    {
         return preferred;
     }
 
@@ -183,11 +185,9 @@ pub fn smart_position(
         for &y in &ys {
             let covered = overlap(x, y, 0);
             let padded = if covered == 0 { overlap(x, y, gap) } else { 0 };
-            let above = above_source.map_or(y < anchor.1, |(_, source_y, _, _)| {
-                y.saturating_add(h).saturating_add(gap) <= source_y
-            });
-            let distance = (i64::from(x) - i64::from(anchor.0)).pow(2)
-                + (i64::from(y) - i64::from(anchor.1)).pow(2);
+            let above = above_source
+                .map_or(y < anchor.1, |(_, source_y, _, _)| y.saturating_add(h).saturating_add(gap) <= source_y);
+            let distance = (i64::from(x) - i64::from(anchor.0)).pow(2) + (i64::from(y) - i64::from(anchor.1)).pow(2);
             let vertical_distance = (i64::from(y) - i64::from(anchor.1)).abs();
             let direction_penalty = !above;
             let clear = covered == 0 && padded == 0;
