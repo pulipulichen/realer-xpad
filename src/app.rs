@@ -921,7 +921,7 @@ impl App {
                         },
                     );
                     let placed = window.is_resizable()
-                        && placement.advance_smart(&surface, position, &others, source_surface.as_ref());
+                        && placement.advance_smart(&surface, position, &others, source_surface.as_ref(), true);
                     if !placed && attempts < 2 * PLACE_RETRIES {
                         return glib::ControlFlow::Continue;
                     }

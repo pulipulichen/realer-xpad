@@ -1454,6 +1454,7 @@ impl ToolWindowPlacement {
                     crate::store::NotePosition::Center,
                     std::slice::from_ref(&source),
                     Some(&source),
+                    false,
                 )
             });
             if placed || attempts >= 20 {

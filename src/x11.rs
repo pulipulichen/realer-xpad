@@ -275,10 +275,8 @@ impl WindowBounds {
     }
 }
 
-/// Place a small tool window beside its source note, preferring the right,
-/// then left, bottom and top. Candidates are clamped to the usable work area
-/// and scored against every visible note so the tool does not cover its source.
-fn adjacent_position(area: Rect, size: (i32, i32), source: Rect, obstacles: &[Rect], gap: i32) -> (i32, i32) {
+/// Place a tool window beside its source note using the established right/left/bottom/top order.
+fn adjacent_tool_position(area: Rect, size: (i32, i32), source: Rect, obstacles: &[Rect], gap: i32) -> (i32, i32) {
     let (ax, ay, aw, ah) = area;
     let (w, h) = (size.0.min(aw), size.1.min(ah));
     let max_x = ax.saturating_add(aw).saturating_sub(w).max(ax);
@@ -315,6 +313,12 @@ fn adjacent_position(area: Rect, size: (i32, i32), source: Rect, obstacles: &[Re
         }
     }
     best.map_or((clamp_x(sx), clamp_y(sy)), |(_, position)| position)
+}
+
+/// Place a new note above its source when possible, then use the shared work-area search.
+fn adjacent_note_position(area: Rect, size: (i32, i32), source: Rect, obstacles: &[Rect], gap: i32) -> (i32, i32) {
+    let anchor = (source.0, source.1.saturating_sub(size.1).saturating_sub(gap));
+    crate::store::smart_position(area, size, anchor, obstacles, gap, Some(source))
 }
 
 unsafe fn send(display: *mut c_void, root: c_ulong, xid: c_ulong, name: &std::ffi::CStr, data: [c_long; 5]) {
@@ -394,6 +398,7 @@ impl Placement {
         position: NotePosition,
         others: &[gdk::Surface],
         source: Option<&gdk::Surface>,
+        prefer_above_source: bool,
     ) -> bool {
         use gtk::prelude::*;
 
@@ -491,17 +496,14 @@ impl Placement {
                 let [left, right, top, bottom] = bounds.frame;
                 let size = (target.2 + left + right, target.3 + top + bottom);
                 let (x, y) = if let Some(origin) = origin {
-                    adjacent_position(area, size, origin, &obstacles, 16 * scale)
+                    if prefer_above_source {
+                        adjacent_note_position(area, size, origin, &obstacles, 8 * scale)
+                    } else {
+                        adjacent_tool_position(area, size, origin, &obstacles, 16 * scale)
+                    }
                 } else {
                     let anchor = (target.0 - left, target.1 - top);
-                    crate::store::smart_position(
-                        area,
-                        size,
-                        anchor,
-                        &obstacles,
-                        8 * scale,
-                        position == NotePosition::BottomRight,
-                    )
+                    crate::store::smart_position(area, size, anchor, &obstacles, 8 * scale, None)
                 };
                 target.0 = x + left;
                 target.1 = y + top;
@@ -591,21 +593,39 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_search_window_prefers_right_of_note_without_overlap() {
+    fn adjacent_tool_window_prefers_right_of_note_without_overlap() {
         let note = (700, 400, 422, 322);
-        assert_eq!(adjacent_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1138, 400));
+        assert_eq!(adjacent_tool_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1138, 400));
     }
 
     #[test]
-    fn adjacent_search_window_uses_left_when_right_edge_has_no_room() {
+    fn adjacent_tool_window_uses_left_when_right_edge_has_no_room() {
         let note = (1500, 400, 422, 322);
-        assert_eq!(adjacent_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1064, 400));
+        assert_eq!(adjacent_tool_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1064, 400));
     }
 
     #[test]
-    fn adjacent_search_window_clamps_to_work_area_near_bottom_edge() {
+    fn adjacent_tool_window_clamps_to_work_area_near_bottom_edge() {
         let note = (700, 850, 422, 322);
-        assert_eq!(adjacent_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1138, 788));
+        assert_eq!(adjacent_tool_position((0, 0, 1920, 1036), (420, 248), note, &[note], 16), (1138, 788));
+    }
+
+    #[test]
+    fn adjacent_note_position_prefers_above_the_source() {
+        let note = (700, 400, 422, 322);
+        assert_eq!(adjacent_note_position((0, 0, 1920, 1036), (420, 248), note, &[note], 8), (700, 144));
+    }
+
+    #[test]
+    fn adjacent_note_position_falls_back_when_above_is_outside_the_work_area() {
+        let note = (1500, 0, 422, 322);
+        assert_eq!(adjacent_note_position((0, 0, 1920, 1036), (420, 248), note, &[note], 8), (1072, 0));
+    }
+
+    #[test]
+    fn adjacent_note_position_stays_inside_work_area_near_bottom_edge() {
+        let note = (700, 850, 422, 322);
+        assert_eq!(adjacent_note_position((0, 0, 1920, 1036), (420, 248), note, &[note], 8), (700, 594));
     }
 
     #[test]

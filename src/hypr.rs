@@ -236,15 +236,12 @@ impl Hyprland {
             monitor_width.saturating_sub(left).saturating_sub(right).max(1),
             monitor_height.saturating_sub(top).saturating_sub(bottom).max(1),
         );
-        let anchor = source.map_or_else(|| position.coordinates(area, width, height, 16), |r| (r.0, r.1));
-        Some(crate::store::smart_position(
-            area,
-            (width, height),
-            anchor,
-            obstacles,
-            8,
-            source.is_none() && position == NotePosition::BottomRight,
-        ))
+        let gap = 8;
+        let anchor = source.map_or_else(
+            || position.coordinates(area, width, height, 16),
+            |r| (r.0, r.1.saturating_sub(height).saturating_sub(gap)),
+        );
+        Some(crate::store::smart_position(area, (width, height), anchor, obstacles, gap, source))
     }
 }
 

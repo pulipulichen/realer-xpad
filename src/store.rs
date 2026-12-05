@@ -119,56 +119,95 @@ impl NotePosition {
 }
 
 /// Find a legal origin using window edges and the preferred anchor. All values use the same units.
+/// When the preferred origin is occupied, clear candidates above the anchor (or source note)
+/// win before distance; if every candidate overlaps, minimize overlap before considering distance.
 pub fn smart_position(
     area: (i32, i32, i32, i32),
     size: (i32, i32),
     anchor: (i32, i32),
     obstacles: &[(i32, i32, i32, i32)],
     gap: i32,
-    prefer_same_row: bool,
+    above_source: Option<(i32, i32, i32, i32)>,
 ) -> (i32, i32) {
     let (ax, ay, aw, ah) = area;
     let (w, h) = (size.0.min(aw), size.1.min(ah));
-    let max_x = ax + aw - w;
-    let max_y = ay + ah - h;
+    let max_x = ax.saturating_add(aw).saturating_sub(w).max(ax);
+    let max_y = ay.saturating_add(ah).saturating_sub(h).max(ay);
     let clamp_x = |x: i32| x.clamp(ax, max_x);
     let clamp_y = |y: i32| y.clamp(ay, max_y);
-    let mut xs = vec![ax, max_x, clamp_x(anchor.0)];
-    let mut ys = vec![ay, max_y, clamp_y(anchor.1)];
+    let preferred = (clamp_x(anchor.0), clamp_y(anchor.1));
+    let overlap = |x: i32, y: i32, pad: i32| -> i64 {
+        obstacles
+            .iter()
+            .map(|&(ox, oy, ow, oh)| {
+                let dx = (x.saturating_add(w).min(ox.saturating_add(ow).saturating_add(pad))
+                    - x.max(ox.saturating_sub(pad)))
+                .max(0);
+                let dy = (y.saturating_add(h).min(oy.saturating_add(oh).saturating_add(pad))
+                    - y.max(oy.saturating_sub(pad)))
+                .max(0);
+                i64::from(dx) * i64::from(dy)
+            })
+            .sum()
+    };
+
+    // Do not move a note away from its configured position when it is already clear.
+    // This also preserves the original behavior when automatic overlap avoidance is off.
+    if obstacles.is_empty() || (overlap(preferred.0, preferred.1, 0) == 0 && overlap(preferred.0, preferred.1, gap) == 0) {
+        return preferred;
+    }
+
+    let mut xs = vec![ax, max_x, preferred.0];
+    let mut ys = vec![ay, max_y, preferred.1];
     for &(x, y, ow, oh) in obstacles {
-        xs.extend([clamp_x(x - w - gap), clamp_x(x + ow + gap), clamp_x(x - w), clamp_x(x + ow)]);
-        ys.extend([clamp_y(y - h - gap), clamp_y(y + oh + gap), clamp_y(y - h), clamp_y(y + oh)]);
+        xs.extend([
+            clamp_x(x.saturating_sub(w).saturating_sub(gap)),
+            clamp_x(x.saturating_add(ow).saturating_add(gap)),
+            clamp_x(x.saturating_sub(w)),
+            clamp_x(x.saturating_add(ow)),
+        ]);
+        ys.extend([
+            clamp_y(y.saturating_sub(h).saturating_sub(gap)),
+            clamp_y(y.saturating_add(oh).saturating_add(gap)),
+            clamp_y(y.saturating_sub(h)),
+            clamp_y(y.saturating_add(oh)),
+        ]);
     }
     xs.sort_unstable();
     xs.dedup();
     ys.sort_unstable();
     ys.dedup();
-    let overlap = |x: i32, y: i32, pad: i32| -> i64 {
-        obstacles
-            .iter()
-            .map(|&(ox, oy, ow, oh)| {
-                let dx = ((x + w).min(ox + ow + pad) - x.max(ox - pad)).max(0);
-                let dy = ((y + h).min(oy + oh + pad) - y.max(oy - pad)).max(0);
-                i64::from(dx) * i64::from(dy)
-            })
-            .sum()
-    };
-    let mut best = (i64::MAX, i64::MAX, true, i64::MAX, i32::MAX, i32::MAX);
-    let mut result = (clamp_x(anchor.0), clamp_y(anchor.1));
+
+    let mut best = None;
     for x in xs {
         for &y in &ys {
-            let distance = i64::from(x - anchor.0).pow(2) + i64::from(y - anchor.1).pow(2);
             let covered = overlap(x, y, 0);
             let padded = if covered == 0 { overlap(x, y, gap) } else { 0 };
-            let other_row = covered == 0 && padded == 0 && prefer_same_row && y != clamp_y(anchor.1);
-            let key = (covered, padded, other_row, distance, (y - anchor.1).abs(), x);
-            if key < best {
-                best = key;
-                result = (x, y);
+            let above = above_source.map_or(y < anchor.1, |(_, source_y, _, _)| {
+                y.saturating_add(h).saturating_add(gap) <= source_y
+            });
+            let distance = (i64::from(x) - i64::from(anchor.0)).pow(2)
+                + (i64::from(y) - i64::from(anchor.1)).pow(2);
+            let vertical_distance = (i64::from(y) - i64::from(anchor.1)).abs();
+            let direction_penalty = !above;
+            let clear = covered == 0 && padded == 0;
+            // For clear candidates, upward preference precedes distance. If all candidates
+            // overlap, the overlap area and distance take precedence, with direction as a tie-break.
+            let key = (
+                covered,
+                padded,
+                clear && direction_penalty,
+                distance,
+                !clear && direction_penalty,
+                vertical_distance,
+                x,
+            );
+            if best.as_ref().is_none_or(|(current, _)| key < *current) {
+                best = Some((key, (x, y)));
             }
         }
     }
-    result
+    best.map_or(preferred, |(_, position)| position)
 }
 
 pub fn now() -> f64 {
@@ -669,17 +708,45 @@ mod tests {
     fn smart_position_avoids_notes_and_handles_negative_origins() {
         let area = (-600, 0, 600, 400);
         let obstacles = [(-300, 200, 300, 200)];
-        assert_eq!(smart_position(area, (200, 100), (-200, 300), &obstacles, 8, false), (-200, 92));
-        assert_eq!(smart_position(area, (600, 400), (0, 0), &obstacles, 8, false), (-600, 0));
+        assert_eq!(smart_position(area, (200, 100), (-200, 300), &obstacles, 8, None), (-200, 92));
+        assert_eq!(smart_position(area, (600, 400), (0, 0), &obstacles, 8, None), (-600, 0));
     }
 
     #[test]
-    fn bottom_right_prefers_left_and_full_area_minimizes_overlap() {
+    fn smart_position_keeps_a_clear_preferred_position() {
+        let area = (0, 0, 1000, 600);
+        let obstacles = [(0, 0, 200, 200)];
+        assert_eq!(smart_position(area, (300, 200), (684, 384), &obstacles, 8, None), (684, 384));
+        assert_eq!(smart_position(area, (300, 200), (684, 384), &[], 8, None), (684, 384));
+    }
+
+    #[test]
+    fn bottom_right_prefers_above_before_other_sides() {
         let area = (0, 0, 1000, 600);
         let obstacles = [(684, 384, 300, 200)];
-        assert_eq!(smart_position(area, (300, 200), (684, 384), &obstacles, 8, true), (376, 384));
+        assert_eq!(smart_position(area, (300, 200), (684, 384), &obstacles, 8, None), (684, 176));
+    }
+
+    #[test]
+    fn source_note_prefers_the_position_directly_above() {
+        let area = (0, 0, 1200, 800);
+        let source = (600, 500, 300, 200);
+        let anchor = (source.0, source.1 - 200 - 8);
+        assert_eq!(smart_position(area, (300, 200), anchor, &[source], 8, Some(source)), anchor);
+    }
+
+    #[test]
+    fn source_note_falls_back_to_the_nearest_side_when_above_is_unavailable() {
+        let area = (0, 0, 1000, 600);
+        let source = (350, 0, 300, 200);
+        let anchor = (source.0, source.1 - 200 - 8);
+        assert_eq!(smart_position(area, (300, 200), anchor, &[source], 8, Some(source)), (42, 0));
+    }
+
+    #[test]
+    fn full_area_minimizes_overlap() {
         let obstacles = [(0, 0, 100, 100), (80, 0, 20, 100)];
-        assert_eq!(smart_position((0, 0, 100, 100), (50, 100), (50, 0), &obstacles, 8, true), (30, 0));
+        assert_eq!(smart_position((0, 0, 100, 100), (50, 100), (50, 0), &obstacles, 8, None), (30, 0));
     }
 
     #[test]
