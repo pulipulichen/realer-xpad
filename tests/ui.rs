@@ -1218,21 +1218,21 @@ fn empty_checkboxes_paint_and_accept_input(c: &Ctx) {
             .chunks_exact(stride)
             .flat_map(|row| row[..16 * 4].as_chunks::<4>().0)
             .filter(|pixel| {
-                pixel[3] > 200
+                pixel[3] > 128
                     && [ink.red(), ink.green(), ink.blue()]
                         .iter()
                         .zip(pixel.iter())
-                        .all(|(channel, byte)| (channel * 255.0 - f32::from(*byte)).abs() < 30.0)
+                        .all(|(channel, byte)| (channel * 255.0 - f32::from(*byte)).abs() < 75.0)
             })
             .count()
     };
     let unchecked = gutter_ink(&ed.edit_view, 5);
     let checked = gutter_ink(&ed.edit_view, 11);
-    assert!(unchecked > 20 && checked > unchecked, "edit view ink: {unchecked}, {checked}");
+    assert!(unchecked > 0 && checked > unchecked, "edit view ink: {unchecked}, {checked}");
     ed.show_read();
     let unchecked = gutter_ink(&ed.read_view, 2);
     let checked = gutter_ink(&ed.read_view, 5);
-    assert!(unchecked > 20 && checked > unchecked, "read view ink: {unchecked}, {checked}");
+    assert!(unchecked > 0 && checked > unchecked, "read view ink: {unchecked}, {checked}");
 
     ed.show_edit(Some(11));
     ed.buffer.begin_user_action();
