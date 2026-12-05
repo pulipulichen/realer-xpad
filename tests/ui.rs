@@ -499,13 +499,31 @@ fn text_cleanup_actions(c: &Ctx) {
     let syntax = find_widget(dialog.upcast_ref(), &|_: &gtk::DropDown| true).unwrap();
     let done = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Done")).unwrap();
 
-    win.window.present();
-    wait_for_focus(&win);
+    // Wayland's present() requests activation. A real click in the note
+    // would focus it directly, so use the headless compositor to do the same.
+    let focus = |window: &gtk::Window, title: &str| {
+        window.set_title(Some(title));
+        pump(50);
+        if std::env::var_os("SWAYSOCK").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let reply = std::process::Command::new("swaymsg")
+                .arg(format!(r#"[title="^{title}$"] focus"#))
+                .output()
+                .expect("focus test window via sway");
+            assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        } else {
+            window.present();
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while !window.is_active() && Instant::now() < until {
+            pump(10);
+        }
+        assert!(window.is_active(), "{title} did not receive keyboard focus");
+    };
+    focus(win.window.upcast_ref(), "Cleanup test note");
     win.editor.show_edit(Some(win.editor.text().chars().count()));
     win.editor.buffer.insert_at_cursor("  next  \n");
     let original = win.editor.text();
-    dialog.present();
-    pump(50);
+    focus(&dialog, "Text Cleanup");
     blank.emit_clicked();
     assert!(dialog.is_visible(), "cleanup dialog must remain open after an action");
     assert_eq!(win.editor.text(), "  **中文**  \n  next  \n");

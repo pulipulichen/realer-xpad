@@ -67,13 +67,14 @@ unset DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 # valid keymap; the key itself is scheduled after the test session.
 wtype -s 1000000 -k F24 >"$tmp/keyboard.log" 2>&1 &
 keyboard_pid=$!
-sway_socket=$(cat "$tmp/socket")
+SWAYSOCK=$(cat "$tmp/socket")
+export SWAYSOCK
 keyboard_ready=false
 for _ in $(seq 50); do
   if ! kill -0 "$keyboard_pid" 2>/dev/null; then
     break
   fi
-  if swaymsg -s "$sway_socket" -r -t get_inputs 2>/dev/null |
+  if swaymsg -s "$SWAYSOCK" -r -t get_inputs 2>/dev/null |
     grep -E '"type"[[:space:]]*:[[:space:]]*"keyboard"' >/dev/null; then
     keyboard_ready=true
     break
