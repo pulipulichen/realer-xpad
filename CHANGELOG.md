@@ -2,6 +2,7 @@
 
 ## 2026-12-05
 
+- Draw checklist boxes at the task marker in both views, including empty `- [ ]` and `- [x]` items. Insert the Markdown separator with the first body text so keyboard and IME input preserve the task and its checked state. Check rendered pixels and undo in the UI tests ([#27](https://github.com/pulipulichen/realer-xpad/issues/27)).
 - Keep original Markdown in the editor while drawing checklist boxes with the same layout in edit and read views. Defer Markdown restyling while an input method is composing ([#23](https://github.com/pulipulichen/realer-xpad/issues/23)).
 - Reuse a modeless Text Cleanup window that operates on the selected note's current buffer and can switch notes ([#24](https://github.com/pulipulichen/realer-xpad/issues/24)).
 - On [CI run 47473972793](https://github.com/pulipulichen/realer-xpad/actions/runs/47473972793) at `f8c1320`, all unit tests passed. The Text Cleanup UI test timed out requesting activation through GTK on headless Wayland. Drive focus changes through Sway's IPC in the headless test to exercise switching between the two windows.

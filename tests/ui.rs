@@ -48,7 +48,7 @@ fn read_text(ed: &MarkdownEditor) -> String {
 
 /// Widget coordinates of the character at `offset` in a text view.
 fn coords(view: &gtk::TextView, offset: i32) -> (f64, f64) {
-    let rect = view.iter_location(&view.buffer().iter_at_offset(offset));
+    let (rect, _) = view.cursor_locations(Some(&view.buffer().iter_at_offset(offset)));
     let (x, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x() + 2, rect.y() + rect.height() / 2);
     (x as f64, y as f64)
 }
@@ -1135,7 +1135,7 @@ fn checkbox_click_area_covers_the_box(c: &Ctx) {
     pump(200);
     let view = &ed.read_view;
     let buf = view.buffer();
-    let text = view.iter_location(&buf.iter_at_offset(2));
+    let (text, _) = view.cursor_locations(Some(&buf.iter_at_offset(2)));
     let at = |bx: i32, by: i32| {
         let (x, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, bx, by);
         (x as f64, y as f64)
@@ -1190,6 +1190,68 @@ fn checklist_edit_layout_and_preedit(c: &Ctx) {
     assert_eq!(ed.text(), "- [ ] 中PBS\n  - [x] 完成");
     win.save_now();
     assert_eq!(c.app.load_note_from_disk(&win.id()).unwrap().text, ed.text());
+}
+
+fn empty_checkboxes_paint_and_accept_input(c: &Ctx) {
+    let win = c.new_window();
+    let ed = &win.editor;
+    // Paint both states at EOF and mid-note. Inspect the gutter pixels so a
+    // hidden prefix and an invisible drawing cannot pass this test.
+    ed.set_text("- [ ]\n- [x]");
+    ed.show_edit(None);
+    let swatch = realer_xpad::theme::swatch("yellow", false);
+    ed.set_swatch(&swatch);
+    let ink = gdk::RGBA::parse(swatch.accent).unwrap();
+    let gutter_ink = |view: &gtk::TextView, offset| {
+        pump(100);
+        let (x, y) = coords(view, offset);
+        let snap = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(view)).snapshot(&snap, view.width().into(), view.height().into());
+        let node = snap.to_node().unwrap();
+        let region = graphene::Rect::new(x as f32 - 24.0, y as f32 - 8.0, 16.0, 16.0);
+        let texture = win.window.renderer().unwrap().render_texture(node, Some(&region));
+        let mut download = gdk::TextureDownloader::new(&texture);
+        download.set_format(gdk::MemoryFormat::R8g8b8a8);
+        let (pixels, stride) = download.download_bytes();
+        pixels
+            .as_ref()
+            .chunks_exact(stride)
+            .flat_map(|row| row[..16 * 4].as_chunks::<4>().0)
+            .filter(|pixel| {
+                pixel[3] > 200
+                    && [ink.red(), ink.green(), ink.blue()]
+                        .iter()
+                        .zip(pixel.iter())
+                        .all(|(channel, byte)| (channel * 255.0 - f32::from(*byte)).abs() < 30.0)
+            })
+            .count()
+    };
+    let unchecked = gutter_ink(&ed.edit_view, 5);
+    let checked = gutter_ink(&ed.edit_view, 11);
+    assert!(unchecked > 20 && checked > unchecked, "edit view ink: {unchecked}, {checked}");
+    ed.show_read();
+    let unchecked = gutter_ink(&ed.read_view, 2);
+    let checked = gutter_ink(&ed.read_view, 5);
+    assert!(unchecked > 20 && checked > unchecked, "read view ink: {unchecked}, {checked}");
+
+    ed.show_edit(Some(11));
+    ed.buffer.begin_user_action();
+    ed.buffer.insert_at_cursor("測試 English！");
+    ed.buffer.end_user_action();
+    pump(50);
+    assert_eq!(ed.text(), "- [ ]\n- [x] 測試 English！");
+    assert_eq!(ed.rendered_text(), "☐ \n☑ 測試 English！");
+    ed.buffer.undo();
+    assert_eq!(ed.text(), "- [ ]\n- [x]");
+    ed.buffer.redo();
+    assert_eq!(ed.text(), "- [ ]\n- [x] 測試 English！");
+
+    ed.set_text("```\n- [ ]");
+    ed.show_edit(Some(9));
+    ed.buffer.begin_user_action();
+    ed.buffer.insert_at_cursor("literal");
+    ed.buffer.end_user_action();
+    assert_eq!(ed.text(), "```\n- [ ]literal");
 }
 
 fn read_view_text_click_enters_edit_at_position(c: &Ctx) {
@@ -1571,6 +1633,7 @@ fn main() {
         ("existing_notes_open_on_show", existing_notes_open_on_show),
         ("read_view_checkbox_click", read_view_checkbox_click),
         ("checklist_edit_layout_and_preedit", checklist_edit_layout_and_preedit),
+        ("empty_checkboxes_paint_and_accept_input", empty_checkboxes_paint_and_accept_input),
         ("checkbox_click_area_covers_the_box", checkbox_click_area_covers_the_box),
         ("read_view_text_click_enters_edit_at_position", read_view_text_click_enters_edit_at_position),
         ("manager_lists_and_filters", manager_lists_and_filters),

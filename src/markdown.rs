@@ -55,7 +55,7 @@ static RE_FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(```|~~~)"));
 static RE_HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"^(#{1,6})[ \t]+"));
 static RE_HR: LazyLock<Regex> = LazyLock::new(|| re(r"^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$"));
 static RE_QUOTE: LazyLock<Regex> = LazyLock::new(|| re(r"^[ \t]*>[ \t]?"));
-static RE_CHECKBOX: LazyLock<Regex> = LazyLock::new(|| re(r"^([ \t]*)[-*+][ \t]+(\[([ xX])\])[ \t]+"));
+static RE_CHECKBOX: LazyLock<Regex> = LazyLock::new(|| re(r"^([ \t]*)[-*+][ \t]+(\[([ xX])\])(?:[ \t]+|$)"));
 static RE_BULLET: LazyLock<Regex> = LazyLock::new(|| re(r"^([ \t]*)[-*+][ \t]+"));
 static RE_ORDERED: LazyLock<Regex> = LazyLock::new(|| re(r"^([ \t]*)(\d+[.)])[ \t]+"));
 
@@ -557,6 +557,16 @@ mod tests {
         assert_eq!(p.checkboxes.iter().map(|c| c.checked).collect::<Vec<_>>(), [false, true]);
         assert_eq!(slice(text, p.checkboxes[0].start, p.checkboxes[0].end), "[ ]");
         assert!(has(text, "done", "done"));
+    }
+
+    #[test]
+    fn empty_checkboxes_and_regular_bullets() {
+        let text = "- [ ]\n  * [X]\n- [x](https://example.com)\n- ordinary item\n+ [x]";
+        let parsed = parse(text);
+        assert_eq!(parsed.checkboxes.iter().map(|c| c.checked).collect::<Vec<_>>(), [false, true, true]);
+        assert_eq!(render(text, &parsed).text, "☐ \n  ☑ \n• x\n• ordinary item\n☑ ");
+        assert_eq!(continue_list("- [ ]"), Some(String::new()));
+        assert_eq!(continue_list("+ [x]"), Some(String::new()));
     }
 
     #[test]

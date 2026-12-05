@@ -18,14 +18,63 @@ const CHECKBOX_SLOP: i32 = 4;
 
 #[derive(Clone, Copy)]
 struct CheckboxPosition {
+    start: i32,
     body: i32,
     index: usize,
     checked: bool,
 }
 
-mod checklist_view {
+mod imp {
     use super::*;
     use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct EditorBuffer {
+        user_action: Cell<bool>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for EditorBuffer {
+        const NAME: &'static str = "RealerXpadEditorBuffer";
+        type Type = super::EditorBuffer;
+        type ParentType = gtk::TextBuffer;
+    }
+
+    impl ObjectImpl for EditorBuffer {}
+    impl TextBufferImpl for EditorBuffer {
+        fn begin_user_action(&self) {
+            self.user_action.set(true);
+            self.parent_begin_user_action();
+        }
+
+        fn end_user_action(&self) {
+            self.user_action.set(false);
+            self.parent_end_user_action();
+        }
+
+        fn insert_text(&self, at: &mut gtk::TextIter, text: &str) {
+            // Typing or committing IME text after an empty task completes the
+            // Markdown separator and the body in a single insertion. An
+            // adjacent link delimiter can still complete a list item's link.
+            let buffer = self.obj();
+            let mut previous = *at;
+            if self.user_action.get()
+                && !text.starts_with([' ', '\t', '\r', '\n', '(', '[', ':'])
+                && buffer.cursor_position() == at.offset()
+                && at.ends_line()
+                && previous.backward_char()
+                && previous.char() == ']'
+                && markdown::parse(&buffer.text(&buffer.start_iter(), at, true))
+                    .checkboxes
+                    .last()
+                    .is_some_and(|item| item.end == at.offset() as usize)
+            {
+                self.parent_insert_text(at, &format!(" {text}"));
+            } else {
+                self.parent_insert_text(at, text);
+            }
+        }
+    }
 
     #[derive(Default)]
     pub struct ChecklistView {
@@ -79,6 +128,7 @@ mod checklist_view {
                 let x = rect.x() as f32;
                 let y = rect.y() as f32 + (rect.height() as f32 - size) / 2.0;
                 let cr = snapshot.append_cairo(&graphene::Rect::new(x, y, size, size));
+                cr.translate(f64::from(x), f64::from(y));
                 let size = f64::from(size);
                 cr.set_source_rgba(
                     f64::from(accent.red()),
@@ -101,7 +151,11 @@ mod checklist_view {
 }
 
 glib::wrapper! {
-    pub struct ChecklistView(ObjectSubclass<checklist_view::ChecklistView>)
+    pub struct EditorBuffer(ObjectSubclass<imp::EditorBuffer>) @extends gtk::TextBuffer;
+}
+
+glib::wrapper! {
+    pub struct ChecklistView(ObjectSubclass<imp::ChecklistView>)
         @extends gtk::TextView, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Scrollable;
 }
@@ -126,7 +180,9 @@ impl ChecklistView {
     }
 
     fn checkbox_slot(&self, item: CheckboxPosition) -> gdk::Rectangle {
-        let text = self.iter_location(&self.buffer().iter_at_offset(item.body));
+        // Anchor before the hidden prefix and preedit text, even if there is
+        // no task body or preedit temporarily wraps it to another line.
+        let text = self.iter_location(&self.buffer().iter_at_offset(item.start));
         gdk::Rectangle::new(text.x() - CHECKBOX_INSET, text.y(), CHECKBOX_INSET, text.height())
     }
 
@@ -228,6 +284,9 @@ fn apply_spans(buffer: &gtk::TextBuffer, spans: &[markdown::Span], markers: &[ma
 
 fn text_view(editable: bool) -> ChecklistView {
     let view: ChecklistView = glib::Object::builder().build();
+    if editable {
+        view.set_buffer(Some(&glib::Object::new::<EditorBuffer>()));
+    }
     view.set_wrap_mode(gtk::WrapMode::WordChar);
     view.set_left_margin(TEXT_INSET);
     view.set_right_margin(TEXT_INSET);
@@ -240,19 +299,17 @@ fn text_view(editable: bool) -> ChecklistView {
     view
 }
 
-fn style_checkboxes(view: &ChecklistView, positions: Vec<(usize, usize, CheckboxPosition)>) {
+fn style_checkboxes(view: &ChecklistView, positions: Vec<CheckboxPosition>) {
     let buffer = view.buffer();
-    let mut boxes = Vec::with_capacity(positions.len());
-    for (start, end, checkbox) in positions {
-        let start = buffer.iter_at_offset(start as i32);
-        let end = buffer.iter_at_offset(end as i32);
+    for item in &positions {
+        let start = buffer.iter_at_offset(item.start);
+        let end = buffer.iter_at_offset(item.body);
         let mut line = start;
         line.set_line_offset(0);
         buffer.apply_tag_by_name("checkbox", &start, &end);
         buffer.apply_tag_by_name("checkbox-indent", &line, &end);
-        boxes.push(checkbox);
     }
-    view.set_checkboxes(boxes);
+    view.set_checkboxes(positions);
 }
 
 fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -667,20 +724,21 @@ impl MarkdownEditor {
             .filter(|marker| marker.tag == "checkbox")
             .zip(&parsed.checkboxes)
             .enumerate()
-            .map(|(index, (marker, checkbox))| {
-                (
-                    marker.start,
-                    marker.end,
-                    CheckboxPosition { index, body: marker.end as i32, checked: checkbox.checked },
-                )
+            .map(|(index, (marker, checkbox))| CheckboxPosition {
+                index,
+                start: marker.start as i32,
+                body: marker.end as i32,
+                checked: checkbox.checked,
             })
             .collect();
         let read_positions = rendered
             .checkboxes
             .iter()
-            .map(|&(start, end, index)| {
-                let body = end + 1; // the glyph and its trailing space
-                (start, body, CheckboxPosition { index, body: body as i32, checked: parsed.checkboxes[index].checked })
+            .map(|&(start, end, index)| CheckboxPosition {
+                index,
+                start: start as i32,
+                body: end as i32 + 1, // the glyph and its trailing space
+                checked: parsed.checkboxes[index].checked,
             })
             .collect();
         style_checkboxes(ChecklistView::of(&self.edit_view), edit_positions);
