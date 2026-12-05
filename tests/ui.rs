@@ -271,6 +271,32 @@ fn x11_pin_action_updates_only_one_note(c: &Ctx) {
     assert!(!reopened.pin_btn.is_active() && !reopened.note.borrow().pinned);
 }
 
+fn new_notes_cycle_visible_palette(c: &Ctx) {
+    use realer_xpad::theme::PALETTE;
+
+    let mut notes = Vec::new();
+    for (color, ..) in PALETTE {
+        let note = c.new_window();
+        assert_eq!(note.note.borrow().color, color);
+        assert_eq!(note.swatch_buttons.len(), 8);
+        assert_eq!(c.app.load_note_from_disk(&note.id()).unwrap().color, color);
+        notes.push(note);
+    }
+    let yellow = c.new_window();
+    assert_eq!(yellow.note.borrow().color, "yellow");
+    let peach = c.new_window();
+    assert_eq!(peach.note.borrow().color, "peach");
+
+    notes[2].hide_note();
+    let red = c.new_window();
+    assert_eq!(red.note.borrow().color, "red");
+    notes[2].show_note();
+    assert_eq!(notes[2].note.borrow().color, "red");
+
+    notes[3].select_color("mint");
+    assert_eq!(c.new_window().note.borrow().color, "pink");
+}
+
 fn default_size_applies_to_new_notes(c: &Ctx) {
     let check_size = |win: &NoteWindow, (width, height)| {
         wait_for_focus(win);
@@ -447,15 +473,22 @@ fn text_cleanup_actions(c: &Ctx) {
     other.editor.set_text("  untouched  ");
     let win = c.new_window();
     pump(100); // The action is invoked directly; compositor focus is not required.
-    let original = "\n  **中文**  \n \t\n  next  \n";
-    win.editor.set_text(original);
+    win.editor.set_text("\n  **中文**  \n \t\n");
     win.editor.show_edit(None);
     gtk::prelude::WidgetExt::activate_action(&win.window, "win.cleanup-open", None).unwrap();
     pump(50);
 
     let dialog = c.app.adw().windows().into_iter().find(|w| w.title().as_deref() == Some("Text Cleanup")).unwrap();
-    assert!(dialog.is_modal());
-    assert_eq!(dialog.transient_for().as_ref(), Some(win.window.upcast_ref()));
+    assert!(!dialog.is_modal());
+    let assert_attached = |note: &NoteWindow| {
+        let parent = Some(note.window.upcast_ref());
+        let until = Instant::now() + Duration::from_secs(3);
+        while dialog.transient_for().as_ref() != parent && Instant::now() < until {
+            pump(20);
+        }
+        assert_eq!(dialog.transient_for().as_ref(), parent);
+    };
+    assert_attached(&win);
 
     let blank = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Remove Blank Lines"))
         .unwrap();
@@ -466,6 +499,13 @@ fn text_cleanup_actions(c: &Ctx) {
     let syntax = find_widget(dialog.upcast_ref(), &|_: &gtk::DropDown| true).unwrap();
     let done = find_widget(dialog.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Done")).unwrap();
 
+    win.window.present();
+    wait_for_focus(&win);
+    win.editor.show_edit(Some(win.editor.text().chars().count()));
+    win.editor.buffer.insert_at_cursor("  next  \n");
+    let original = win.editor.text();
+    dialog.present();
+    pump(50);
     blank.emit_clicked();
     assert!(dialog.is_visible(), "cleanup dialog must remain open after an action");
     assert_eq!(win.editor.text(), "  **中文**  \n  next  \n");
@@ -501,6 +541,14 @@ fn text_cleanup_actions(c: &Ctx) {
     comments.emit_clicked();
     assert_eq!(win.editor.text(), "<p>keep</p>");
 
+    gtk::prelude::WidgetExt::activate_action(&other.window, "win.cleanup-open", None).unwrap();
+    let windows: Vec<_> =
+        c.app.adw().windows().into_iter().filter(|w| w.title().as_deref() == Some("Text Cleanup")).collect();
+    assert_eq!(windows.as_slice(), std::slice::from_ref(&dialog));
+    assert_attached(&other);
+    trim.emit_clicked();
+    assert_eq!(other.editor.text(), "untouched");
+    assert_eq!(win.editor.text(), "<p>keep</p>");
     done.emit_clicked();
     assert!(!dialog.is_visible());
 }
@@ -1055,8 +1103,8 @@ fn read_view_checkbox_click(c: &Ctx) {
     win.editor.show_read();
     pump(200);
     let offset = read_text(&win.editor).find("buy").map(|b| read_text(&win.editor)[..b].chars().count()).unwrap();
-    let (x, y) = coords(&win.editor.read_view, offset as i32 - 2); // the ☐ before "buy"
-    win.editor.read_click(x, y);
+    let (x, y) = coords(&win.editor.read_view, offset as i32);
+    win.editor.read_click(x - 16.0, y);
     assert_eq!(win.editor.text(), "- [ ] call mom\n- [x] buy milk");
     assert!(win.editor.reading()); // toggling does not leave the read view
 }
@@ -1069,23 +1117,13 @@ fn checkbox_click_area_covers_the_box(c: &Ctx) {
     pump(200);
     let view = &ed.read_view;
     let buf = view.buffer();
-    let glyph = view.iter_location(&buf.iter_at_offset(0));
-    let space = view.iter_location(&buf.iter_at_offset(1));
     let text = view.iter_location(&buf.iter_at_offset(2));
-    assert!(glyph.height() > text.height(), "the box is drawn larger than the text");
     let at = |bx: i32, by: i32| {
         let (x, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, bx, by);
         (x as f64, y as f64)
     };
-    let mid = glyph.y() + glyph.height() / 2;
-    // Just left of the box, the box's right edge, the space after it, and
-    // just above it all toggle.
-    let hits = [
-        (glyph.x() - 3, mid),
-        (glyph.x() + glyph.width() - 1, mid),
-        (space.x() + space.width() - 1, mid),
-        (glyph.x() + glyph.width() / 2, glyph.y() - 2),
-    ];
+    let mid = text.y() + text.height() / 2;
+    let hits = [(text.x() - 24, mid), (text.x() - 8, mid), (text.x() - 1, mid), (text.x() - 15, text.y() - 2)];
     for (n, (bx, by)) in hits.into_iter().enumerate() {
         let (x, y) = at(bx, by);
         ed.read_click(x, y);
@@ -1098,6 +1136,42 @@ fn checkbox_click_area_covers_the_box(c: &Ctx) {
     ed.read_click(x, y);
     assert_eq!(ed.text(), "- [ ] buy milk");
     assert!(!ed.reading());
+}
+
+fn checklist_edit_layout_and_preedit(c: &Ctx) {
+    let win = c.new_window();
+    let ed = &win.editor;
+    ed.set_text("- [ ] PBS\n  - [x] 完成");
+    ed.show_read();
+    pump(70);
+    let first_read = coords(&ed.read_view, 2);
+    let second_read = coords(&ed.read_view, 10);
+    ed.show_edit(Some(0));
+    pump(70);
+    assert_eq!(first_read, coords(&ed.edit_view, 6));
+    assert_eq!(second_read, coords(&ed.edit_view, 18));
+    assert_eq!(ed.buffer.cursor_position(), 6);
+    ed.show_edit(Some(8));
+    ed.edit_view.emit_by_name::<()>("move-cursor", &[&gtk::MovementStep::DisplayLineEnds, &-1_i32, &false]);
+    assert_eq!(ed.buffer.cursor_position(), 6);
+    assert_eq!(ed.buffer.text(&ed.buffer.start_iter(), &ed.buffer.end_iter(), false), "PBS\n  完成");
+
+    ed.edit_view.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+    ed.buffer.insert_at_cursor("中");
+    let cursor = ed.buffer.cursor_position();
+    pump(50);
+    assert_eq!(ed.rendered_text(), "☐ PBS\n  ☑ 完成");
+    assert_eq!(ed.buffer.cursor_position(), cursor);
+    ed.edit_view.emit_by_name::<()>("preedit-changed", &[&""]);
+    pump(50);
+    assert_eq!(ed.text(), "- [ ] 中PBS\n  - [x] 完成");
+    assert_eq!(ed.rendered_text(), "☐ 中PBS\n  ☑ 完成");
+    ed.buffer.undo();
+    assert_eq!(ed.text(), "- [ ] PBS\n  - [x] 完成");
+    ed.buffer.redo();
+    assert_eq!(ed.text(), "- [ ] 中PBS\n  - [x] 完成");
+    win.save_now();
+    assert_eq!(c.app.load_note_from_disk(&win.id()).unwrap().text, ed.text());
 }
 
 fn read_view_text_click_enters_edit_at_position(c: &Ctx) {
@@ -1451,6 +1525,7 @@ fn main() {
         ("tools_and_strokes", tools_and_strokes),
         ("toolbar_follows_window_activation", toolbar_follows_window_activation),
         ("x11_pin_action_updates_only_one_note", x11_pin_action_updates_only_one_note),
+        ("new_notes_cycle_visible_palette", new_notes_cycle_visible_palette),
         ("default_size_applies_to_new_notes", default_size_applies_to_new_notes),
         ("preferences_are_shared_and_persist", preferences_are_shared_and_persist),
         ("search_replace_and_reset_size", search_replace_and_reset_size),
@@ -1477,6 +1552,7 @@ fn main() {
         ("delete_empty_note_skips_confirmation", delete_empty_note_skips_confirmation),
         ("existing_notes_open_on_show", existing_notes_open_on_show),
         ("read_view_checkbox_click", read_view_checkbox_click),
+        ("checklist_edit_layout_and_preedit", checklist_edit_layout_and_preedit),
         ("checkbox_click_area_covers_the_box", checkbox_click_area_covers_the_box),
         ("read_view_text_click_enters_edit_at_position", read_view_text_click_enters_edit_at_position),
         ("manager_lists_and_filters", manager_lists_and_filters),

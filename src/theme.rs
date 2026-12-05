@@ -61,15 +61,33 @@ const fn sw(bg: &'static str, fg: &'static str, accent: &'static str, label: &'s
 }
 
 /// `(name, light, dark)`
-pub const PALETTE: [(&str, Swatch, Swatch); 7] = [
+pub const PALETTE: [(&str, Swatch, Swatch); 8] = [
     ("yellow", sw("#fff4b0", "#3d3510", "#a07000", "Lemon"), sw("#3b3418", "#f5ecc2", "#f0c43c", "Lemon")),
     ("peach", sw("#ffdcc2", "#45250f", "#c4561a", "Peach"), sw("#422a1c", "#f8dccb", "#ff9a5c", "Peach")),
+    ("red", sw("#ffd1ca", "#4d1b17", "#ac2722", "Red"), sw("#4b2422", "#ffe0db", "#ff9387", "Red")),
     ("pink", sw("#ffd6e4", "#4a1730", "#c2316b", "Rose"), sw("#40222f", "#f9d6e3", "#ff7aab", "Rose")),
     ("lavender", sw("#e6dcff", "#2c1d57", "#6d48d4", "Lavender"), sw("#2f2846", "#e3dbff", "#ab92ff", "Lavender")),
     ("sky", sw("#d3eaff", "#0f2f4f", "#1d6fc4", "Sky"), sw("#1e3247", "#d5e9ff", "#6cb4ff", "Sky")),
     ("mint", sw("#cdf3de", "#0f3a26", "#1c8a55", "Mint"), sw("#1c3a2d", "#d0f3e0", "#5bd69a", "Mint")),
     ("graphite", sw("#e8e9ed", "#1f2228", "#4a5260", "Graphite"), sw("#26282d", "#e6e7eb", "#a6afbf", "Graphite")),
 ];
+
+pub fn next_note_color<'a>(visible: impl IntoIterator<Item = &'a str>, next_repeated: &mut usize) -> &'static str {
+    let mut used = [false; PALETTE.len()];
+    for color in visible {
+        // Unknown legacy colors render with the first swatch.
+        let index = PALETTE.iter().position(|swatch| swatch.0 == color).unwrap_or(0);
+        used[index] = true;
+    }
+    if let Some(index) = used.iter().position(|&used| !used) {
+        *next_repeated = 0;
+        PALETTE[index].0
+    } else {
+        let index = *next_repeated;
+        *next_repeated = (index + 1) % PALETTE.len();
+        PALETTE[index].0
+    }
+}
 
 pub fn swatch(color: &str, dark: bool) -> Swatch {
     let (_, light, dark_sw) = PALETTE.iter().find(|p| p.0 == color).unwrap_or(&PALETTE[0]);
@@ -147,6 +165,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_note_uses_free_colors_before_cycling() {
+        let mut next_repeated = 0;
+        let mut visible = Vec::new();
+        for (name, ..) in PALETTE {
+            assert_eq!(next_note_color(visible.iter().copied(), &mut next_repeated), name);
+            visible.push(name);
+        }
+        for (name, ..) in PALETTE.into_iter().cycle().take(PALETTE.len() + 1) {
+            assert_eq!(next_note_color(visible.iter().copied(), &mut next_repeated), name);
+        }
+        visible.remove(2);
+        assert_eq!(next_note_color(visible.iter().copied(), &mut next_repeated), "red");
+        visible.push("red");
+        assert_eq!(next_note_color(visible.iter().copied(), &mut next_repeated), "yellow");
+    }
+
+    #[test]
     fn text_scale_steps() {
         assert_eq!(step_text_scale(1.0, true), 1.1);
         assert_eq!(step_text_scale(1.0, false), 0.9);
@@ -169,6 +204,15 @@ mod tests {
     fn contrast(a: &str, b: &str) -> f64 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn palette_text_is_readable() {
+        for (name, light, dark) in PALETTE {
+            for swatch in [light, dark] {
+                assert!(contrast(swatch.fg, swatch.bg) >= 4.5, "text on {name} note");
+            }
+        }
     }
 
     /// Colour dots are ringed with their accent and shown on the popover of a

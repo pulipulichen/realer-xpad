@@ -103,7 +103,6 @@ pub struct Inner {
     pub placeholder: gtk::Label,
     resize_generation: std::cell::Cell<u32>,
     toast: adw::ToastOverlay,
-    cleanup_dialog: RefCell<Option<Rc<CleanupDialog>>>,
     pub undo_btn: gtk::Button,
     pub redo_btn: gtk::Button,
     /// Text, pen, highlighter, shape and eraser, in the tool row.
@@ -367,7 +366,6 @@ impl NoteWindow {
             placeholder,
             resize_generation: Default::default(),
             toast,
-            cleanup_dialog: RefCell::default(),
             undo_btn,
             redo_btn,
             tool_buttons,
@@ -1048,14 +1046,25 @@ impl NoteWindow {
     }
 
     fn open_cleanup(&self) {
-        let dialog = self.0.cleanup_dialog.borrow_mut().get_or_insert_with(|| CleanupDialog::new(self)).clone();
-        dialog.open();
+        if let Some(app) = self.app() {
+            app.cleanup_dialog().open(self);
+        }
     }
 
-    fn close_cleanup(&self, focus: bool) {
-        if let Some(dialog) = self.0.cleanup_dialog.borrow().as_ref() {
-            dialog.close(focus);
+    pub(crate) fn close_cleanup(&self) {
+        self.with_cleanup(|dialog| dialog.close(false));
+    }
+
+    fn with_cleanup(&self, f: impl FnOnce(&CleanupDialog)) {
+        if let Some(dialog) = self.app().and_then(|app| app.existing_cleanup_dialog())
+            && dialog.targets(self)
+        {
+            f(&dialog);
         }
+    }
+
+    fn cleanup_open(&self) -> bool {
+        self.app().and_then(|app| app.existing_cleanup_dialog()).is_some_and(|dialog| dialog.targets(self))
     }
 
     fn with_search(&self, f: impl FnOnce(&SearchDialog)) {
@@ -1190,7 +1199,7 @@ impl NoteWindow {
             let n = self.note.borrow();
             (n.mode.clone(), !n.text.trim().is_empty())
         };
-        if mode == "text" && has_text && !self.search_open() {
+        if mode == "text" && has_text && !self.search_open() && !self.cleanup_open() {
             self.editor.show_read();
         }
         self.save_now();
@@ -1198,8 +1207,8 @@ impl NoteWindow {
 
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> bool {
         use gdk::Key;
-        if self.window.visible_dialog().is_some() {
-            return false; // keys belong to the dialog (Esc closes it)
+        if self.window.visible_dialog().is_some() || self.editor.composing() {
+            return false;
         }
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
@@ -1297,7 +1306,8 @@ impl NoteWindow {
         if let Some(app) = self.app() {
             app.apply_pin(self);
         }
-        self.with_search(|d| d.sync_pin(self));
+        self.with_search(|d| sync_tool_pin(&d.window, self));
+        self.with_cleanup(|d| sync_tool_pin(&d.window, self));
         self.schedule_save();
     }
 
@@ -1388,7 +1398,7 @@ impl NoteWindow {
 
     pub fn hide_note(&self) {
         self.close_search(false);
-        self.close_cleanup(false);
+        self.close_cleanup();
         if let Some(app) = self.app() {
             app.sync_geometry(self);
         }
@@ -1404,23 +1414,84 @@ impl NoteWindow {
     }
 }
 
-/// A modal text-cleanup window owned by one note. It stays open between actions
-/// so several cleanup operations can be applied in sequence.
-struct CleanupDialog {
+/// Coordinates X11 placement and cancels any pending move when a modeless
+/// window closes or switches to a different note.
+#[derive(Default)]
+struct ToolWindowPlacement(Rc<std::cell::Cell<u32>>);
+
+impl ToolWindowPlacement {
+    fn cancel(&self) {
+        self.0.set(self.0.get().wrapping_add(1));
+    }
+
+    fn attach(&self, window: &gtk::Window, note: &NoteWindow) {
+        self.cancel();
+        if !crate::x11::supports(&gtk::prelude::WidgetExt::display(window)) {
+            window.set_transient_for(Some(&note.window));
+            return;
+        }
+        // KWin can center a transient on its parent. Place the floating window
+        // before assigning the parent, then verify again after restoring the link.
+        window.set_transient_for(None::<&gtk::Window>);
+        let ticket = self.0.get();
+        let generation = Rc::downgrade(&self.0);
+        let window = window.downgrade();
+        let note = note.weak();
+        let mut placement = crate::x11::Placement::default();
+        let mut attempts = 0;
+        let mut transient_set = false;
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some((window, note)) = window.upgrade().zip(note.upgrade().map(NoteWindow)) else {
+                return glib::ControlFlow::Break;
+            };
+            if !generation.upgrade().is_some_and(|current| current.get() == ticket) {
+                return glib::ControlFlow::Break;
+            }
+            attempts += 1;
+            let placed = window.surface().zip(note.window.surface()).is_some_and(|(surface, source)| {
+                placement.advance_smart(
+                    &surface,
+                    crate::store::NotePosition::Center,
+                    std::slice::from_ref(&source),
+                    Some(&source),
+                )
+            });
+            if placed || attempts >= 20 {
+                if transient_set {
+                    return glib::ControlFlow::Break;
+                }
+                window.set_transient_for(Some(&note.window));
+                sync_tool_pin(&window, &note);
+                transient_set = true;
+                placement = crate::x11::Placement::default();
+                attempts = 0;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
+fn sync_tool_pin(window: &gtk::Window, note: &NoteWindow) {
+    if let Some(surface) = window.surface() {
+        crate::x11::set_above(&surface, note.note.borrow().pinned);
+    }
+}
+
+/// One reusable, modeless cleanup window per application.
+pub(crate) struct CleanupDialog {
     window: gtk::Window,
-    note: Weak<Inner>,
+    target: RefCell<Weak<Inner>>,
     syntax: gtk::DropDown,
     status: gtk::Label,
+    placement: ToolWindowPlacement,
 }
 
 impl CleanupDialog {
-    fn new(note: &NoteWindow) -> Rc<Self> {
-        let app = note.app().expect("note has an application");
+    pub(crate) fn new(app: &App) -> Rc<Self> {
         let window = gtk::Window::builder()
             .application(app.adw())
             .title("Text Cleanup")
-            .transient_for(&note.window)
-            .modal(true)
+            .modal(false)
             .default_width(480)
             .default_height(350)
             .resizable(false)
@@ -1493,7 +1564,13 @@ impl CleanupDialog {
         content.append(&footer);
         window.set_child(Some(&content));
 
-        let dialog = Rc::new(Self { window, note: note.weak(), syntax, status });
+        let dialog = Rc::new(Self {
+            window,
+            target: RefCell::default(),
+            syntax,
+            status,
+            placement: ToolWindowPlacement::default(),
+        });
 
         let weak = Rc::downgrade(&dialog);
         blank_button.connect_clicked(move |button| {
@@ -1577,35 +1654,42 @@ impl CleanupDialog {
     }
 
     fn apply(&self, operation: crate::cleanup::Cleanup, changed: &str, unchanged: &str) {
-        if let Some(note) = self.note.upgrade().map(NoteWindow) {
+        if let Some(note) = self.target.borrow().upgrade().map(NoteWindow) {
             let modified = note.cleanup(operation);
             self.status.set_label(if modified { changed } else { unchanged });
-            self.status.set_visible(true);
-            self.window.present();
         } else {
             self.status.set_label("This note is no longer available.");
-            self.status.set_visible(true);
-            self.window.set_visible(false);
         }
+        self.status.set_visible(true);
     }
 
-    fn open(&self) {
-        self.status.set_label("");
-        self.status.set_visible(false);
+    fn targets(&self, note: &NoteWindow) -> bool {
+        self.target.borrow().ptr_eq(&note.weak())
+    }
+
+    fn open(&self, note: &NoteWindow) {
+        if !self.targets(note) {
+            *self.target.borrow_mut() = note.weak();
+            self.placement.attach(&self.window, note);
+            self.status.set_visible(false);
+        }
         self.window.unmaximize();
         self.window.unfullscreen();
         self.window.present();
+        sync_tool_pin(&self.window, note);
     }
 
     fn close(&self, focus: bool) {
+        self.placement.cancel();
         self.window.set_visible(false);
         if focus
-            && let Some(note) = self.note.upgrade().map(NoteWindow)
+            && let Some(note) = self.target.borrow().upgrade().map(NoteWindow)
             && note.window.is_visible()
         {
             note.window.present();
-            note.editor.show_edit(None);
         }
+        self.target.replace(Weak::new());
+        self.window.set_transient_for(None::<&gtk::Window>);
     }
 }
 
@@ -1621,7 +1705,7 @@ pub(crate) struct SearchDialog {
     status: gtk::Label,
     controls: [gtk::Button; 4],
     index: std::cell::Cell<usize>,
-    placement_generation: std::cell::Cell<u32>,
+    placement: ToolWindowPlacement,
 }
 
 impl SearchDialog {
@@ -1679,7 +1763,7 @@ impl SearchDialog {
             status,
             controls: [previous, next, replace, replace_all],
             index: Default::default(),
-            placement_generation: Default::default(),
+            placement: ToolWindowPlacement::default(),
         });
         let weak = Rc::downgrade(&dialog);
         dialog.query.connect_changed(move |_| {
@@ -1766,14 +1850,7 @@ impl SearchDialog {
         let selected = buffer.selection_bounds().map(|(a, b)| buffer.text(&a, &b, false));
         self.close(false);
         *self.target.borrow_mut() = note.weak();
-        // KWin centers transient dialogs over their parent. On X11, map first
-        // without a transient relationship so the work-area placement request
-        // can put this tool beside the note; restore transiency after placement.
-        if crate::x11::supports(&gtk::prelude::WidgetExt::display(&self.window)) {
-            self.window.set_transient_for(None::<&gtk::Window>);
-        } else {
-            self.window.set_transient_for(Some(&note.window));
-        }
+        self.placement.attach(&self.window, note);
         self.window.unmaximize();
         self.window.unfullscreen();
         self.window.set_default_size(420, 220);
@@ -1786,58 +1863,7 @@ impl SearchDialog {
         self.window.present();
         self.query.grab_focus();
         self.refresh(true);
-        self.sync_pin(note);
-        // Native Wayland lets the compositor position a transient; X11 exposes
-        // work-area and actual window geometry so we can explicitly avoid overlap.
-        let weak = Rc::downgrade(self);
-        let generation = self.placement_generation.get();
-        let mut placement = crate::x11::Placement::default();
-        let mut attempts = 0;
-        let mut transient_set = false;
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            let Some(d) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if generation != d.placement_generation.get() {
-                return glib::ControlFlow::Break;
-            }
-            let Some(note) = d.target() else { return glib::ControlFlow::Break };
-            attempts += 1;
-            if let (Some(surface), Some(source)) = (d.window.surface(), note.window.surface()) {
-                if !crate::x11::supports(&surface.display()) {
-                    return glib::ControlFlow::Break;
-                }
-                d.sync_pin(&note);
-                if placement.advance_smart(
-                    &surface,
-                    crate::store::NotePosition::Center,
-                    std::slice::from_ref(&source),
-                    Some(&source),
-                ) {
-                    if transient_set {
-                        return glib::ControlFlow::Break;
-                    }
-                    // KWin can recenter the window when the transient parent is
-                    // assigned. Re-run placement once after restoring that link.
-                    d.window.set_transient_for(Some(&note.window));
-                    d.sync_pin(&note);
-                    transient_set = true;
-                    placement = crate::x11::Placement::default();
-                }
-            }
-            if attempts >= 20 && !transient_set {
-                d.window.set_transient_for(Some(&note.window));
-                d.sync_pin(&note);
-                transient_set = true;
-                placement = crate::x11::Placement::default();
-                attempts = 0;
-            }
-            if attempts >= 20 && transient_set { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
-        });
-    }
-
-    fn sync_pin(&self, note: &NoteWindow) {
-        if let Some(surface) = self.window.surface() {
-            crate::x11::set_above(&surface, note.note.borrow().pinned);
-        }
+        sync_tool_pin(&self.window, note);
     }
 
     fn matches(&self, note: &NoteWindow) -> Vec<(i32, i32)> {
@@ -1902,7 +1928,7 @@ impl SearchDialog {
     }
 
     fn close(&self, focus: bool) {
-        self.placement_generation.set(self.placement_generation.get().wrapping_add(1));
+        self.placement.cancel();
         let note = self.target();
         *self.target.borrow_mut() = Weak::new();
         self.window.set_visible(false);

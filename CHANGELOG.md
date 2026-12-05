@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05
+
+- Keep original Markdown in the editor while drawing checklist boxes with the same layout in edit and read views. Defer Markdown restyling while an input method is composing ([#23](https://github.com/pulipulichen/realer-xpad/issues/23)).
+- Reuse a modeless Text Cleanup window that operates on the selected note's current buffer and can switch notes ([#24](https://github.com/pulipulichen/realer-xpad/issues/24)).
+- Add a red swatch and choose unused colors from visible notes before cycling through the palette. Cover color persistence, hidden notes, and manual color changes in regression tests ([#25](https://github.com/pulipulichen/realer-xpad/issues/25)).
+
 ## 2026-12-04
 
 - Position new X11 notes using their mapped window bounds and monitor panel reservations in X11 root pixels. Verify the resulting position and request a smaller initial window when it exceeds the work area ([#17](https://github.com/pulipulichen/realer-xpad/issues/17)).

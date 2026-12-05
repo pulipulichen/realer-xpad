@@ -1,10 +1,10 @@
 //! Markdown editor: a live-styled edit view plus a clean rendered read view.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
-use gtk::{gdk, glib, pango};
+use gtk::{gdk, glib, graphene, pango};
 
 use crate::markdown::{self, Parsed, Rendered};
 use crate::theme::{Swatch, rgba};
@@ -13,10 +13,136 @@ use crate::theme::{Swatch, rgba};
 /// values, so the cursor of an empty note sits right where the hint starts.
 pub const TEXT_INSET: i32 = 32;
 pub const TEXT_TOP: i32 = 6;
-/// Read-view checkboxes are drawn this much larger than the text…
-const CHECKBOX_SCALE: f64 = 1.3;
-/// …and clicks this many pixels around them still hit them.
+const CHECKBOX_INSET: i32 = 22;
 const CHECKBOX_SLOP: i32 = 4;
+
+#[derive(Clone, Copy)]
+struct CheckboxPosition {
+    body: i32,
+    index: usize,
+    checked: bool,
+}
+
+mod checklist_view {
+    use super::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct ChecklistView {
+        pub(super) boxes: RefCell<Vec<CheckboxPosition>>,
+        pub(super) accent: RefCell<Option<gdk::RGBA>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ChecklistView {
+        const NAME: &'static str = "RealerXpadChecklistView";
+        type Type = super::ChecklistView;
+        type ParentType = gtk::TextView;
+    }
+
+    impl ObjectImpl for ChecklistView {}
+    impl WidgetImpl for ChecklistView {}
+    impl TextViewImpl for ChecklistView {
+        fn move_cursor(&self, step: gtk::MovementStep, count: i32, extend_selection: bool) {
+            self.parent_move_cursor(step, count, extend_selection);
+            let view = self.obj();
+            let buffer = view.buffer();
+            if !view.is_editable() || extend_selection || buffer.has_selection() {
+                return;
+            }
+            // Home and paragraph navigation can land at the start of the raw
+            // prefix. Place an editing caret after the hidden Markdown.
+            let Some(tag) = buffer.tag_table().lookup("checkbox") else { return };
+            let mut caret = buffer.iter_at_mark(&buffer.get_insert());
+            if caret.has_tag(&tag) && caret.forward_to_tag_toggle(Some(&tag)) {
+                buffer.place_cursor(&caret);
+            }
+        }
+
+        fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
+            self.parent_snapshot_layer(layer, snapshot.clone());
+            if layer != gtk::TextViewLayer::AboveText {
+                return;
+            }
+            let view = self.obj();
+            let visible = view.visible_rect();
+            let accent = self.accent.borrow().unwrap_or(gdk::RGBA::BLACK);
+            let first_visible = view.line_at_y(visible.y()).0.offset();
+            let boxes = self.boxes.borrow();
+            let first = boxes.partition_point(|item| item.body < first_visible);
+            for item in &boxes[first..] {
+                let rect = view.checkbox_slot(*item);
+                if rect.y() >= visible.y() + visible.height() {
+                    break;
+                }
+                let size = rect.height().clamp(10, 16) as f32;
+                let x = rect.x() as f32;
+                let y = rect.y() as f32 + (rect.height() as f32 - size) / 2.0;
+                let cr = snapshot.append_cairo(&graphene::Rect::new(x, y, size, size));
+                let size = f64::from(size);
+                cr.set_source_rgba(
+                    f64::from(accent.red()),
+                    f64::from(accent.green()),
+                    f64::from(accent.blue()),
+                    f64::from(accent.alpha()),
+                );
+                cr.set_line_width(1.5);
+                cr.rectangle(1.0, 1.0, size - 2.0, size - 2.0);
+                let _ = cr.stroke();
+                if item.checked {
+                    cr.move_to(size * 0.22, size * 0.50);
+                    cr.line_to(size * 0.43, size * 0.71);
+                    cr.line_to(size * 0.79, size * 0.29);
+                    let _ = cr.stroke();
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct ChecklistView(ObjectSubclass<checklist_view::ChecklistView>)
+        @extends gtk::TextView, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Scrollable;
+}
+
+impl ChecklistView {
+    fn of(view: &gtk::TextView) -> &Self {
+        view.downcast_ref().expect("Markdown editor uses a ChecklistView")
+    }
+
+    fn set_checkboxes(&self, positions: Vec<CheckboxPosition>) {
+        use gtk::subclass::prelude::ObjectSubclassIsExt;
+
+        self.imp().boxes.replace(positions);
+        self.queue_draw();
+    }
+
+    fn set_accent(&self, swatch: &Swatch) {
+        use gtk::subclass::prelude::ObjectSubclassIsExt;
+
+        self.imp().accent.replace(gdk::RGBA::parse(swatch.accent).ok());
+        self.queue_draw();
+    }
+
+    fn checkbox_slot(&self, item: CheckboxPosition) -> gdk::Rectangle {
+        let text = self.iter_location(&self.buffer().iter_at_offset(item.body));
+        gdk::Rectangle::new(text.x() - CHECKBOX_INSET, text.y(), CHECKBOX_INSET, text.height())
+    }
+
+    fn checkbox_at(&self, x: f64, y: f64) -> Option<CheckboxPosition> {
+        use gtk::subclass::prelude::ObjectSubclassIsExt;
+
+        let (x, y) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        self.imp().boxes.borrow().iter().copied().find(|&item| {
+            let slot = self.checkbox_slot(item);
+            slot.x() - CHECKBOX_SLOP <= x
+                && x < slot.x() + slot.width()
+                && slot.y() - CHECKBOX_SLOP <= y
+                && y < slot.y() + slot.height() + CHECKBOX_SLOP
+        })
+    }
+}
 
 fn create_tags(buffer: &gtk::TextBuffer) {
     // Creation order is priority order: later tags win on conflicts.
@@ -38,7 +164,8 @@ fn create_tags(buffer: &gtk::TextBuffer) {
         tag("fence").family("monospace").scale(0.85).build(),
         tag("hr").build(),
         tag("bullet").weight(700).build(),
-        tag("checkbox").weight(700).build(),
+        tag("checkbox").invisible(true).build(),
+        tag("checkbox-indent").indent(CHECKBOX_INSET).build(),
         tag("search-hit").background("#fce68a").foreground("#242424").build(),
         tag("search-current").background("#e89629").foreground("#171717").build(),
     ];
@@ -49,17 +176,16 @@ fn create_tags(buffer: &gtk::TextBuffer) {
 
 fn apply_palette(buffer: &gtk::TextBuffer, sw: &Swatch) {
     let table = buffer.tag_table();
-    let (dim, faint, tint) = (rgba(sw.fg, 0.5), rgba(sw.fg, 0.32), rgba(sw.fg, 0.08));
+    let (faint, tint) = (rgba(sw.fg, 0.32), rgba(sw.fg, 0.08));
     let quote = rgba(sw.fg, 0.75);
     let get = |name: &str| table.lookup(name).expect("tag exists");
     for name in ["marker", "fence", "hr"] {
         get(name).set_foreground(Some(&faint));
     }
-    get("done").set_foreground(Some(&dim));
     get("quote").set_foreground(Some(&quote));
     get("code").set_background(Some(&tint));
     get("code_block").set_paragraph_background(Some(&tint));
-    for name in ["link", "bullet", "checkbox"] {
+    for name in ["link", "bullet"] {
         get(name).set_foreground(Some(sw.accent));
     }
 }
@@ -84,6 +210,7 @@ fn apply_spans(buffer: &gtk::TextBuffer, spans: &[markdown::Span], markers: &[ma
         "hr",
         "bullet",
         "checkbox",
+        "checkbox-indent",
     ] {
         buffer.remove_tag_by_name(name, &start, &end);
     }
@@ -99,19 +226,33 @@ fn apply_spans(buffer: &gtk::TextBuffer, spans: &[markdown::Span], markers: &[ma
     }
 }
 
-fn text_view(editable: bool) -> gtk::TextView {
-    let view = gtk::TextView::builder()
-        .wrap_mode(gtk::WrapMode::WordChar)
-        .left_margin(TEXT_INSET)
-        .right_margin(TEXT_INSET)
-        .top_margin(TEXT_TOP)
-        .bottom_margin(TEXT_INSET)
-        .editable(editable)
-        .cursor_visible(editable)
-        .build();
+fn text_view(editable: bool) -> ChecklistView {
+    let view: ChecklistView = glib::Object::builder().build();
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.set_left_margin(TEXT_INSET);
+    view.set_right_margin(TEXT_INSET);
+    view.set_top_margin(TEXT_TOP);
+    view.set_bottom_margin(TEXT_INSET);
+    view.set_editable(editable);
+    view.set_cursor_visible(editable);
     view.add_css_class("note-text");
     create_tags(&view.buffer());
     view
+}
+
+fn style_checkboxes(view: &ChecklistView, positions: Vec<(usize, usize, CheckboxPosition)>) {
+    let buffer = view.buffer();
+    let mut boxes = Vec::with_capacity(positions.len());
+    for (start, end, checkbox) in positions {
+        let start = buffer.iter_at_offset(start as i32);
+        let end = buffer.iter_at_offset(end as i32);
+        let mut line = start;
+        line.set_line_offset(0);
+        buffer.apply_tag_by_name("checkbox", &start, &end);
+        buffer.apply_tag_by_name("checkbox-indent", &line, &end);
+        boxes.push(checkbox);
+    }
+    view.set_checkboxes(boxes);
 }
 
 fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -126,6 +267,7 @@ pub struct Inner {
     parsed: RefCell<Parsed>,
     rendered: RefCell<Rendered>,
     pending: RefCell<Option<glib::SourceId>>,
+    composing: Cell<bool>,
     on_changed: RefCell<Vec<Box<dyn Fn()>>>,
 }
 
@@ -183,25 +325,21 @@ impl Default for MarkdownEditor {
 
 impl MarkdownEditor {
     pub fn new() -> Self {
-        let stack =
-            gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(120).build();
+        let stack = gtk::Stack::new();
         let edit_view = text_view(true);
         let read_view = text_view(false);
-        // A shown checkbox is a click target: make it bigger than the text.
-        if let Some(tag) = read_view.buffer().tag_table().lookup("checkbox") {
-            tag.set_scale(CHECKBOX_SCALE);
-        }
         stack.add_named(&scrolled(&edit_view), Some("edit"));
         stack.add_named(&scrolled(&read_view), Some("read"));
 
         let editor = MarkdownEditor(Rc::new(Inner {
             buffer: edit_view.buffer(),
             stack,
-            edit_view,
-            read_view,
+            edit_view: edit_view.upcast(),
+            read_view: read_view.upcast(),
             parsed: RefCell::default(),
             rendered: RefCell::default(),
             pending: RefCell::default(),
+            composing: Cell::default(),
             on_changed: RefCell::default(),
         }));
         editor.connect_signals();
@@ -221,6 +359,16 @@ impl MarkdownEditor {
         self.buffer.connect_changed(move |_| {
             if let Some(ed) = Self::upgrade(&weak) {
                 ed.on_buffer_changed();
+            }
+        });
+
+        let weak = self.weak();
+        self.edit_view.connect_preedit_changed(move |_, text| {
+            if let Some(ed) = Self::upgrade(&weak)
+                && ed.composing.replace(!text.is_empty())
+                && text.is_empty()
+            {
+                ed.schedule_refresh();
             }
         });
 
@@ -327,10 +475,16 @@ impl MarkdownEditor {
     pub fn set_swatch(&self, sw: &Swatch) {
         apply_palette(&self.buffer, sw);
         apply_palette(&self.read_view.buffer(), sw);
+        ChecklistView::of(&self.edit_view).set_accent(sw);
+        ChecklistView::of(&self.read_view).set_accent(sw);
     }
 
     pub fn reading(&self) -> bool {
         self.stack.visible_child_name().as_deref() == Some("read")
+    }
+
+    pub(crate) fn composing(&self) -> bool {
+        self.composing.get()
     }
 
     pub fn show_read(&self) {
@@ -350,7 +504,7 @@ impl MarkdownEditor {
     pub fn show_edit(&self, source_offset: Option<usize>) {
         self.stack.set_visible_child_name("edit");
         if let Some(offset) = source_offset {
-            self.buffer.place_cursor(&self.buffer.iter_at_offset(offset as i32));
+            self.buffer.place_cursor(&self.buffer.iter_at_offset(self.editable_offset(offset) as i32));
         }
         self.edit_view.grab_focus();
     }
@@ -473,6 +627,13 @@ impl MarkdownEditor {
     // -- internals ------------------------------------------------------
 
     fn on_buffer_changed(&self) {
+        self.schedule_refresh();
+        for f in self.on_changed.borrow().iter() {
+            f();
+        }
+    }
+
+    fn schedule_refresh(&self) {
         // Coalesce bursts of edits (e.g. paste) into one restyle.
         if self.pending.borrow().is_none() {
             let weak = self.weak();
@@ -484,12 +645,12 @@ impl MarkdownEditor {
             });
             *self.pending.borrow_mut() = Some(id);
         }
-        for f in self.on_changed.borrow().iter() {
-            f();
-        }
     }
 
     pub fn refresh(&self) {
+        if self.composing.get() {
+            return;
+        }
         if let Some(id) = self.pending.borrow_mut().take() {
             id.remove();
         }
@@ -500,6 +661,30 @@ impl MarkdownEditor {
         let read_buf = self.read_view.buffer();
         read_buf.set_text(&rendered.text);
         apply_spans(&read_buf, &rendered.spans, &[]);
+        let edit_positions = parsed
+            .markers
+            .iter()
+            .filter(|marker| marker.tag == "checkbox")
+            .zip(&parsed.checkboxes)
+            .enumerate()
+            .map(|(index, (marker, checkbox))| {
+                (
+                    marker.start,
+                    marker.end,
+                    CheckboxPosition { index, body: marker.end as i32, checked: checkbox.checked },
+                )
+            })
+            .collect();
+        let read_positions = rendered
+            .checkboxes
+            .iter()
+            .map(|&(start, end, index)| {
+                let body = end + 1; // the glyph and its trailing space
+                (start, body, CheckboxPosition { index, body: body as i32, checked: parsed.checkboxes[index].checked })
+            })
+            .collect();
+        style_checkboxes(ChecklistView::of(&self.edit_view), edit_positions);
+        style_checkboxes(ChecklistView::of(&self.read_view), read_positions);
         *self.parsed.borrow_mut() = parsed;
         *self.rendered.borrow_mut() = rendered;
     }
@@ -509,24 +694,18 @@ impl MarkdownEditor {
         view.iter_at_location(bx, by).map(|it| it.offset() as usize)
     }
 
-    /// The checkbox whose box, the space after it, or a few pixels around
-    /// them are at widget coordinates `(x, y)` in the read view.
-    fn checkbox_at(&self, x: f64, y: f64) -> Option<usize> {
-        let view = &self.read_view;
-        let buf = view.buffer();
-        let (bx, by) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-        self.rendered.borrow().checkboxes.iter().find_map(|&(start, _, i)| {
-            let glyph = view.iter_location(&buf.iter_at_offset(start as i32));
-            let space = view.iter_location(&buf.iter_at_offset(start as i32 + 1));
-            let (left, right) = (glyph.x() - CHECKBOX_SLOP, space.x() + space.width());
-            let (top, bottom) = (glyph.y() - CHECKBOX_SLOP, glyph.y() + glyph.height() + CHECKBOX_SLOP);
-            (left <= bx && bx < right && top <= by && by < bottom).then_some(i)
-        })
+    fn editable_offset(&self, offset: usize) -> usize {
+        self.parsed
+            .borrow()
+            .markers
+            .iter()
+            .find(|marker| marker.tag == "checkbox" && marker.start <= offset && offset < marker.end)
+            .map_or(offset, |marker| marker.end)
     }
 
     fn read_target(&self, x: f64, y: f64) -> Option<ReadTarget> {
-        if let Some(i) = self.checkbox_at(x, y) {
-            return Some(ReadTarget::Checkbox(i));
+        if let Some(item) = ChecklistView::of(&self.read_view).checkbox_at(x, y) {
+            return Some(ReadTarget::Checkbox(item.index));
         }
         let offset = Self::offset_at(&self.read_view, x, y)?;
         let rendered = self.rendered.borrow();
@@ -554,14 +733,19 @@ impl MarkdownEditor {
 
     /// Click in the edit view: toggles checkboxes, Ctrl+click opens links.
     pub fn edit_click(&self, n_press: i32, x: f64, y: f64, ctrl: bool) {
-        if n_press != 1 || self.buffer.has_selection() {
+        if n_press != 1 || self.buffer.has_selection() || self.composing.get() {
+            return;
+        }
+        if let Some(item) = ChecklistView::of(&self.edit_view).checkbox_at(x, y) {
+            self.buffer.place_cursor(&self.buffer.iter_at_offset(item.body));
+            self.toggle_checkbox(item.index);
+            self.refresh();
             return;
         }
         let Some(offset) = Self::offset_at(&self.edit_view, x, y) else { return };
-        let hit = self.parsed.borrow().checkboxes.iter().position(|cb| cb.start <= offset && offset < cb.end);
-        if let Some(i) = hit {
-            self.toggle_checkbox(i);
-            return;
+        let body = self.editable_offset(offset);
+        if body != offset {
+            self.buffer.place_cursor(&self.buffer.iter_at_offset(body as i32));
         }
         if ctrl {
             let link = self
@@ -583,9 +767,17 @@ impl MarkdownEditor {
     }
 
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        if self.composing() {
+            return false;
+        }
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let cursor = self.buffer.cursor_position() as usize;
         match key {
+            gdk::Key::BackSpace if !self.buffer.has_selection() && cursor > 0 => {
+                self.editable_offset(cursor - 1) == cursor
+            }
+
             gdk::Key::b | gdk::Key::B if ctrl => {
                 self.wrap_selection("**");
                 true

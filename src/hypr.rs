@@ -122,6 +122,11 @@ impl Hyprland {
         Ok(reply)
     }
 
+    pub fn active_workspace(&self) -> Option<i64> {
+        let reply = self.request("j/activeworkspace").ok()?;
+        serde_json::from_str::<Value>(&reply).ok()?["id"].as_i64()
+    }
+
     pub fn clients(&self) -> Vec<Value> {
         self.request("j/clients").ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
     }

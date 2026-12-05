@@ -84,6 +84,26 @@ pub fn supports(display: &gdk::Display) -> bool {
     display.type_().name() == "GdkX11Display"
 }
 
+pub fn on_current_desktop(surface: &gdk::Surface) -> bool {
+    use gtk::prelude::*;
+
+    let display = surface.display();
+    let display = display.to_glib_none().0;
+    unsafe {
+        let raw = gdk_x11_display_get_xdisplay(display);
+        gdk_x11_display_error_trap_push(display);
+        let root = gdk_x11_display_get_xrootwindow(display);
+        let current = property(raw, root, c"_NET_CURRENT_DESKTOP".as_ptr()).and_then(|v| v.first().copied());
+        let window = gdk_x11_surface_get_xid(surface.to_glib_none().0);
+        let desktop = property(raw, window, c"_NET_WM_DESKTOP".as_ptr()).and_then(|v| v.first().copied());
+        let hidden = property(raw, window, c"_NET_WM_STATE".as_ptr())
+            .is_some_and(|v| v.contains(&XInternAtom(raw, c"_NET_WM_STATE_HIDDEN".as_ptr(), 0)));
+        gdk_x11_display_error_trap_pop_ignored(display);
+        !hidden
+            && desktop.zip(current).is_none_or(|(desktop, current)| desktop == current || desktop as u32 == u32::MAX)
+    }
+}
+
 unsafe fn property(display: *mut c_void, window: c_ulong, name: *const std::ffi::c_char) -> Option<Vec<c_ulong>> {
     let atom = unsafe { XInternAtom(display, name, 0) };
     let mut actual_type = 0;

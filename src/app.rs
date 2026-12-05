@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 
 use crate::hypr::Hyprland;
 use crate::manager::Manager;
-use crate::note_window::{NoteWindow, SearchDialog};
+use crate::note_window::{CleanupDialog, NoteWindow, SearchDialog};
 use crate::store::{DEFAULT_SIZE, MAX_NOTE_SIZE, MIN_NOTE_SIZE, Note, NotePosition, NoteStore, default_data_dir};
 use crate::{APP_ID, APP_NAME, VERSION, cli, theme, tray, xpad};
 
@@ -30,6 +30,8 @@ pub struct AppInner {
     windows: RefCell<HashMap<String, NoteWindow>>,
     manager: RefCell<Option<Manager>>,
     search_dialog: RefCell<Option<Rc<SearchDialog>>>,
+    cleanup_dialog: RefCell<Option<Rc<CleanupDialog>>>,
+    next_repeated_color: Cell<usize>,
     preferences: glib::WeakRef<adw::PreferencesWindow>,
     newest_note_window: glib::WeakRef<adw::ApplicationWindow>,
     /// Keeps the app running with every window closed, like xpad, until Quit.
@@ -64,6 +66,8 @@ impl App {
             windows: RefCell::default(),
             manager: RefCell::default(),
             search_dialog: RefCell::default(),
+            cleanup_dialog: RefCell::default(),
+            next_repeated_color: Cell::default(),
             preferences: glib::WeakRef::new(),
             newest_note_window: glib::WeakRef::new(),
             hold: RefCell::default(),
@@ -95,6 +99,14 @@ impl App {
 
     pub(crate) fn existing_search_dialog(&self) -> Option<Rc<SearchDialog>> {
         self.0.search_dialog.borrow().clone()
+    }
+
+    pub(crate) fn cleanup_dialog(&self) -> Rc<CleanupDialog> {
+        self.0.cleanup_dialog.borrow_mut().get_or_insert_with(|| CleanupDialog::new(self)).clone()
+    }
+
+    pub(crate) fn existing_cleanup_dialog(&self) -> Option<Rc<CleanupDialog>> {
+        self.0.cleanup_dialog.borrow().clone()
     }
 
     pub fn hypr(&self) -> Option<Hyprland> {
@@ -253,6 +265,7 @@ impl App {
         self.sync_visible_geometry(&windows);
         for win in windows {
             win.close_search(false);
+            win.close_cleanup();
             win.save_now();
         }
         self.0.tray.borrow_mut().take();
@@ -287,9 +300,11 @@ impl App {
     pub fn load_notes(&self, store: NoteStore) {
         for win in self.windows() {
             win.close_search(false);
+            win.close_cleanup();
             win.window.destroy();
         }
         self.0.windows.borrow_mut().clear();
+        self.0.next_repeated_color.set(0);
         let notes = store.load_all().into_iter().map(|n| (n.id.clone(), Rc::new(RefCell::new(n)))).collect();
         *self.0.notes.borrow_mut() = notes;
         let scale = store.setting("text-scale").and_then(|v| v.parse::<f64>().ok()).filter(|s| s.is_finite());
@@ -393,14 +408,8 @@ impl App {
         let (width, height) = self.new_note_size();
         let position = self.new_note_position();
         let pinned = self.0.store.borrow().as_ref().is_none_or(NoteStore::pin_new_notes);
-        let mut note = Note { width, height, pinned, ..Note::default() };
-        if !self.0.windows.borrow().is_empty() {
-            // inherit the colour of the most recently used note
-            let notes = self.notes();
-            if let Some(last) = notes.iter().max_by(|a, b| a.borrow().updated.total_cmp(&b.borrow().updated)) {
-                note.color = last.borrow().color.clone();
-            }
-        }
+        let color = self.new_note_color();
+        let note = Note { width, height, pinned, color: color.into(), ..Note::default() };
         let id = note.id.clone();
         let note = Rc::new(RefCell::new(note));
         self.0.notes.borrow_mut().insert(id.clone(), note.clone());
@@ -420,6 +429,40 @@ impl App {
             win.show_note();
         }
         self.changed();
+    }
+
+    fn new_note_color(&self) -> &'static str {
+        let hypr = self.hypr().and_then(|hypr| {
+            let workspace = hypr.active_workspace()?;
+            Some((workspace, hypr.clients()))
+        });
+        let colors: Vec<_> = self
+            .windows()
+            .into_iter()
+            .filter(|note| {
+                note.window.is_visible()
+                    && note.window.surface().is_none_or(|surface| {
+                        use gtk::gdk::{Toplevel, ToplevelState, prelude::ToplevelExt};
+
+                        if crate::x11::supports(&surface.display()) {
+                            return crate::x11::on_current_desktop(&surface);
+                        }
+                        if let Some((workspace, clients)) = &hypr
+                            && let Some(client) = Hyprland::find_in(clients, &note.initial_title(), None)
+                        {
+                            return client["workspace"]["id"].as_i64() == Some(*workspace) || client["pinned"] == true;
+                        }
+                        surface.downcast::<Toplevel>().is_ok_and(|top| {
+                            !top.state().intersects(ToplevelState::MINIMIZED | ToplevelState::SUSPENDED)
+                        })
+                    })
+            })
+            .map(|note| note.note.borrow().color.clone())
+            .collect();
+        let mut next_repeated = self.0.next_repeated_color.get();
+        let color = theme::next_note_color(colors.iter().map(String::as_str), &mut next_repeated);
+        self.0.next_repeated_color.set(next_repeated);
+        color
     }
 
     pub fn show_note(&self, id: &str) {
@@ -460,6 +503,7 @@ impl App {
         self.sync_visible_geometry(&windows);
         for win in windows {
             win.close_search(false);
+            win.close_cleanup();
             win.save_now();
             win.window.set_visible(false);
         }
@@ -482,6 +526,7 @@ impl App {
         let win = self.0.windows.borrow_mut().remove(id);
         if let Some(win) = win {
             win.close_search(false);
+            win.close_cleanup();
             win.window.destroy();
         }
         self.changed();

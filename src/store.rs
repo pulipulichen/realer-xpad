@@ -26,7 +26,15 @@ use crate::drawing::{Picture, Stroke};
 /// App settings, beside the notes so they follow `REALER_XPAD_DATA`.
 const SETTINGS: &str = "settings.conf";
 
-pub const COLORS: [&str; 7] = ["yellow", "peach", "pink", "lavender", "sky", "mint", "graphite"];
+pub const COLORS: [&str; crate::theme::PALETTE.len()] = {
+    let mut colors = [""; crate::theme::PALETTE.len()];
+    let mut index = 0;
+    while index < colors.len() {
+        colors[index] = crate::theme::PALETTE[index].0;
+        index += 1;
+    }
+    colors
+};
 pub const DEFAULT_COLOR: &str = "yellow";
 pub const DEFAULT_SIZE: (i32, i32) = (300, 200);
 pub const MIN_NOTE_SIZE: (i32, i32) = (230, 140);
